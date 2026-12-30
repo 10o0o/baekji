@@ -1,0 +1,28 @@
+[package]
+name = "baekji-tools"
+description = "Core 4 coding agent tools (read, grep, bash, apply_patch), safety guards, and output slicer for baekji"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+baekji-protocol.workspace = true
+ignore.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+xxhash-rust.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

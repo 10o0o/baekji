@@ -1,0 +1,1447 @@
+use crate::approval::{ApprovalGate, ApprovalRequest};
+use crate::async_bash::{AsyncBashManager, CompletedBgJob};
+use crate::checkpoint::CheckpointStack;
+use crate::compaction::{compact_history, estimate_messages_tokens};
+use crate::hooks::HookRunner;
+use crate::prompt::build_system_prompt;
+use crate::shadow_verify::ShadowVerifier;
+use crate::skills::SkillIndex;
+use anyhow::{Context, Result};
+use baekji_protocol::{
+    ApprovalMode, CacheMeter, ContentBlock, EvalStreamEvent, EvalVerdict, HarnessConfig,
+    JsonStreamEvent, Message, ModelRef, SessionTree, StopReason, StreamDelta, ThinkingLevel,
+    TokenUsage, ToolDef,
+};
+use baekji_providers::{
+    DelegatedEvaluator, NativeProvider, NativeProviderEvaluator, ProviderError, ResolvedRoute,
+    SubscriptionRouter, TurnRequest,
+};
+use baekji_tools::{
+    ReadCache, RepoMapCache, apply_landlock_if_enabled, assert_readable_target,
+    unified_tool_definitions,
+};
+use base64::Engine as _;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Default)]
+pub struct VerifyState {
+    pub had_code_edit: bool,
+    pub unverified_edits: usize,
+    pub edit_seq: u64,
+    pub last_bash_exit_code: Option<i32>,
+}
+
+impl VerifyState {
+    pub fn format_badge(&self) -> String {
+        if !self.had_code_edit {
+            "verify: --".to_string()
+        } else if self.unverified_edits > 0 {
+            format!("verify: pending ({})", self.unverified_edits)
+        } else if let Some(rc) = self.last_bash_exit_code
+            && rc != 0
+        {
+            format!("verify: exit={rc}")
+        } else {
+            "verify: ok".to_string()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KernelTelemetry {
+    pub steps: usize,
+    pub async_detaches: usize,
+    pub async_auto_pushes: usize,
+    pub async_barrier_joins: usize,
+    pub shadow_launches: usize,
+    pub shadow_coalesce_hits: usize,
+    pub quota_fallbacks: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct KernelRunReport {
+    pub final_text: String,
+    pub stop_reason: StopReason,
+    pub usage: TokenUsage,
+    pub active_model: ModelRef,
+    pub telemetry: KernelTelemetry,
+}
+
+pub struct AgentKernel {
+    pub(crate) cwd: PathBuf,
+    pub(crate) cfg: HarnessConfig,
+    router: Arc<SubscriptionRouter>,
+    route: ResolvedRoute,
+    active_model: ModelRef,
+    provider: Arc<dyn NativeProvider>,
+    evaluator: Arc<dyn DelegatedEvaluator>,
+    session: SessionTree,
+    system_prompt: String,
+    tools: Vec<ToolDef>,
+    pub(crate) read_cache: Arc<Mutex<ReadCache>>,
+    repo_map_cache: RepoMapCache,
+    cache_meter: CacheMeter,
+    pub(crate) verify_state: VerifyState,
+    pub(crate) async_bash: AsyncBashManager,
+    pub(crate) shadow_verifier: ShadowVerifier,
+    pub(crate) approval_gate: ApprovalGate,
+    pub(crate) checkpoints: CheckpointStack,
+    pub(crate) hook_runner: HookRunner,
+    skills: SkillIndex,
+    pub(crate) telemetry: KernelTelemetry,
+    max_steps: usize,
+    provider_configured: bool,
+    context_budget_tokens: u64,
+}
+
+impl AgentKernel {
+    pub fn new(
+        cwd: impl Into<PathBuf>,
+        cfg: HarnessConfig,
+        router: Arc<SubscriptionRouter>,
+        route: ResolvedRoute,
+        session_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let cwd = cwd.into();
+        let _ = apply_landlock_if_enabled(cfg.sandbox.enable_landlock, &cwd);
+        let active_model = route.active_model.clone();
+        let provider = router.build_native_provider(&active_model)?;
+        let evaluator = router.build_evaluator(&route);
+        let session = if session_path.as_ref().exists() {
+            SessionTree::load(session_path)?
+        } else {
+            SessionTree::create(
+                session_path,
+                &cwd.to_string_lossy(),
+                &active_model.display_with_thinking(),
+            )?
+        };
+        Self::with_provider(
+            cwd,
+            cfg,
+            router,
+            route,
+            active_model,
+            provider,
+            evaluator,
+            session,
+        )
+    }
+
+    /// Zero-config tolerant constructor for interactive TUI: if the preferred model's provider
+    /// has no credentials yet, tries any connected fallback model or boots in unconfigured
+    /// onboarding mode so the user can run `/connect` right inside the TUI.
+    pub fn new_interactive(
+        cwd: impl Into<PathBuf>,
+        cfg: HarnessConfig,
+        router: Arc<SubscriptionRouter>,
+        route: ResolvedRoute,
+        session_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let cwd = cwd.into();
+        let _ = apply_landlock_if_enabled(cfg.sandbox.enable_landlock, &cwd);
+        let mut active_model = route.active_model.clone();
+        let (provider, configured) = if router.auth_store().is_connected(&active_model.provider)
+            && let Ok(p) = router.build_native_provider(&active_model)
+        {
+            (p, true)
+        } else {
+            let mut found = None;
+            for cand in &route.fallback_chain {
+                if router.auth_store().is_connected(&cand.provider)
+                    && let Ok(p) = router.build_native_provider(cand)
+                {
+                    active_model = cand.clone();
+                    found = Some(p);
+                    break;
+                }
+            }
+            match found {
+                Some(p) => (p, true),
+                None => router.build_native_provider_or_unconfigured(&active_model),
+            }
+        };
+        let evaluator = router.build_evaluator(&route);
+        let session = if session_path.as_ref().exists() {
+            SessionTree::load(session_path)?
+        } else {
+            SessionTree::create(
+                session_path,
+                &cwd.to_string_lossy(),
+                &active_model.display_with_thinking(),
+            )?
+        };
+        let mut k = Self::with_provider(
+            cwd,
+            cfg,
+            router,
+            route,
+            active_model,
+            provider,
+            evaluator,
+            session,
+        )?;
+        k.provider_configured = configured;
+        Ok(k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_provider(
+        cwd: PathBuf,
+        cfg: HarnessConfig,
+        router: Arc<SubscriptionRouter>,
+        route: ResolvedRoute,
+        active_model: ModelRef,
+        provider: Arc<dyn NativeProvider>,
+        evaluator: Arc<dyn DelegatedEvaluator>,
+        session: SessionTree,
+    ) -> Result<Self> {
+        let mut repo_map_cache = RepoMapCache::default();
+        let system_prompt = build_system_prompt(&cwd, &active_model, &cfg, &mut repo_map_cache);
+        let async_floor = if cfg.async_bash.enabled {
+            Some(cfg.async_bash.detach_floor_ms)
+        } else {
+            None
+        };
+        let tools = unified_tool_definitions(cfg.bash_timeout_sec, async_floor);
+        let skills = SkillIndex::discover(&cwd);
+        let async_bash = AsyncBashManager::new(cfg.async_bash.detach_floor_ms);
+        let shadow_verifier = ShadowVerifier::new(cfg.shadow_verify.enabled);
+        let approval_gate = ApprovalGate::new(cfg.sandbox.approval_mode);
+        let hook_runner = HookRunner::new(cfg.hooks.clone());
+
+        Ok(Self {
+            cwd,
+            cfg,
+            router,
+            route,
+            active_model,
+            provider,
+            evaluator,
+            session,
+            system_prompt,
+            tools,
+            read_cache: Arc::new(Mutex::new(ReadCache::default())),
+            repo_map_cache,
+            cache_meter: CacheMeter::default(),
+            verify_state: VerifyState::default(),
+            async_bash,
+            shadow_verifier,
+            approval_gate,
+            checkpoints: CheckpointStack::default(),
+            hook_runner,
+            skills,
+            telemetry: KernelTelemetry::default(),
+            max_steps: 120,
+            provider_configured: true,
+            context_budget_tokens: 180_000,
+        })
+    }
+
+    pub fn set_max_steps(&mut self, max_steps: usize) {
+        self.max_steps = max_steps.max(1);
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn active_model(&self) -> &ModelRef {
+        &self.active_model
+    }
+
+    pub fn available_models(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |s: &str| {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        };
+        let active = self.active_model.display_with_thinking();
+        push_unique(&active);
+        if let Ok(entry) = self.router.profiles_config().get(&self.route.profile_name) {
+            push_unique(&entry.worker_default);
+            push_unique(&entry.peak_worker);
+            push_unique(&entry.frontier_default);
+            for f in &entry.fallback_chain {
+                push_unique(f);
+            }
+        }
+        out
+    }
+
+    pub fn route(&self) -> &ResolvedRoute {
+        &self.route
+    }
+
+    pub fn cache_meter(&self) -> &CacheMeter {
+        &self.cache_meter
+    }
+
+    pub fn verify_state(&self) -> &VerifyState {
+        &self.verify_state
+    }
+
+    pub fn session(&self) -> &SessionTree {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut SessionTree {
+        &mut self.session
+    }
+
+    pub fn skills(&self) -> &SkillIndex {
+        &self.skills
+    }
+
+    pub fn telemetry(&self) -> KernelTelemetry {
+        let mut t = self.telemetry.clone();
+        let (launches, hits) = self.shadow_verifier.stats();
+        t.shadow_launches = launches;
+        t.shadow_coalesce_hits = hits;
+        t
+    }
+
+    pub fn config(&self) -> &HarnessConfig {
+        &self.cfg
+    }
+
+    pub fn approval_mode(&self) -> ApprovalMode {
+        self.approval_gate.mode()
+    }
+
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        self.approval_gate.set_mode(mode);
+    }
+
+    pub fn set_approval_sender(&mut self, tx: Option<mpsc::UnboundedSender<ApprovalRequest>>) {
+        self.approval_gate.set_sender(tx);
+    }
+
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    pub async fn undo_last_turn(&mut self) -> Result<Option<(String, Vec<String>)>> {
+        let res = self.checkpoints.undo_last(&self.cwd)?;
+        if res.is_some() {
+            self.read_cache.lock().await.clear();
+        }
+        Ok(res)
+    }
+
+    /// Rewinds the active session branch to right before the last user turn AND reverts
+    /// the last file-mutating checkpoint (if any), returning `(user_prompt, reverted_files)`.
+    pub async fn rewind_last_turn(&mut self) -> Result<Option<(String, Vec<String>)>> {
+        let Some(prompt_text) = self.session.rewind_last_user_turn() else {
+            return Ok(None);
+        };
+        let reverted = self
+            .checkpoints
+            .undo_last(&self.cwd)?
+            .map(|(_, files)| files)
+            .unwrap_or_default();
+        if !reverted.is_empty() {
+            self.read_cache.lock().await.clear();
+        }
+        Ok(Some((prompt_text, reverted)))
+    }
+
+    pub fn is_provider_configured(&self) -> bool {
+        self.provider_configured
+    }
+
+    pub fn set_thinking_level(&mut self, level: Option<ThinkingLevel>) {
+        self.active_model.thinking = level;
+    }
+
+    pub fn set_context_budget(&mut self, tokens: u64) {
+        if tokens >= 8_000 {
+            self.context_budget_tokens = tokens;
+        }
+    }
+
+    pub fn estimated_context_tokens(&self) -> u64 {
+        if self.cache_meter.last_context_tokens > 0 {
+            self.cache_meter.last_context_tokens
+        } else {
+            estimate_messages_tokens(&self.session.active_messages()) as u64
+        }
+    }
+
+    pub fn context_budget_tokens(&self) -> u64 {
+        self.context_budget_tokens
+    }
+
+    pub async fn load_session(&mut self, path: &Path) -> Result<usize> {
+        let loaded = SessionTree::load(path)?;
+        let msg_count = loaded.active_messages().len();
+        self.session = loaded;
+        self.read_cache.lock().await.clear();
+        self.cache_meter.reset();
+        self.verify_state = VerifyState::default();
+        Ok(msg_count)
+    }
+
+    pub async fn switch_model(&mut self, spec: &str) -> Result<()> {
+        let next = ModelRef::parse(spec)?;
+        let next_provider = self.router.build_native_provider(&next)?;
+        self.provider.close().await;
+        self.provider = next_provider;
+        self.active_model = next;
+        self.provider_configured = true;
+        self.system_prompt = build_system_prompt(
+            &self.cwd,
+            &self.active_model,
+            &self.cfg,
+            &mut self.repo_map_cache,
+        );
+        Ok(())
+    }
+
+    pub async fn compact_now(&mut self, keep_recent: usize) -> Result<usize> {
+        let msgs = self.session.active_messages();
+        let (summary, _kept, dropped) = compact_history(&msgs, keep_recent);
+        if dropped == 0 {
+            return Ok(0);
+        }
+        self.session.append_compaction(summary, dropped)?;
+        self.read_cache.lock().await.clear();
+        Ok(dropped)
+    }
+
+    /// Executes an isolated `Claude` CLI (`stream-json`) diff evaluation (`/eval`, `--eval`).
+    pub async fn evaluate_with_claude(
+        &self,
+        spec_summary: &str,
+        event_tx: mpsc::UnboundedSender<EvalStreamEvent>,
+        cancel: CancellationToken,
+    ) -> Result<EvalVerdict> {
+        self.review_diff(spec_summary, true, event_tx, cancel).await
+    }
+
+    /// Runs a read-only diff review either via the active native provider (default, works
+    /// with any connected provider) or via the external `claude -p` CLI when requested.
+    pub async fn review_diff(
+        &self,
+        spec_summary: &str,
+        use_claude_cli: bool,
+        event_tx: mpsc::UnboundedSender<EvalStreamEvent>,
+        cancel: CancellationToken,
+    ) -> Result<EvalVerdict> {
+        let diff_out = Command::new("git")
+            .args(["-C", &self.cwd.to_string_lossy(), "diff", "HEAD"])
+            .output()
+            .context("failed to run git diff HEAD")?;
+        let git_diff = String::from_utf8_lossy(&diff_out.stdout).to_string();
+        if git_diff.trim().is_empty() {
+            anyhow::bail!("working tree diff is clean — nothing to review");
+        }
+        let verify_summary = format!(
+            "{} | cache={}",
+            self.verify_state.format_badge(),
+            self.cache_meter.format_badge()
+        );
+        let verdict = if use_claude_cli {
+            self.evaluator
+                .evaluate_diff(
+                    &self.cwd,
+                    spec_summary,
+                    &git_diff,
+                    &verify_summary,
+                    event_tx,
+                    cancel,
+                )
+                .await?
+        } else {
+            let native_eval =
+                NativeProviderEvaluator::new(self.provider.clone(), self.active_model.clone());
+            native_eval
+                .evaluate_diff(
+                    &self.cwd,
+                    spec_summary,
+                    &git_diff,
+                    &verify_summary,
+                    event_tx,
+                    cancel,
+                )
+                .await?
+        };
+        Ok(verdict)
+    }
+
+    pub async fn shutdown(&mut self) {
+        self.shadow_verifier.cancel_current().await;
+        self.checkpoints.commit_turn();
+        self.async_bash.kill_all().await;
+        self.provider.close().await;
+    }
+
+    /// Executes one full user prompt through the multi-turn agent loop until completion,
+    /// handling parallel tool execution, zero-poll async bash pushes + end barrier,
+    /// Shadow Verification prefetch/coalesce, and terminal 429 quota fallback.
+    pub async fn run_prompt(
+        &mut self,
+        user_input: &str,
+        delta_tx: mpsc::UnboundedSender<StreamDelta>,
+        json_tx: Option<mpsc::UnboundedSender<JsonStreamEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<KernelRunReport> {
+        let expanded_skill = self.maybe_expand_skill_command(user_input)?;
+        let (expanded_input, attached_paths) = self.maybe_expand_at_mentions(&expanded_skill);
+        let (image_blocks, _image_names) = extract_attached_images(
+            &self.cwd,
+            &expanded_skill,
+            &self.cfg.sandbox.allow_env_templates,
+        );
+        if !attached_paths.is_empty() {
+            let _ = delta_tx.send(StreamDelta::Status(format!(
+                "Attached {} file(s): {}",
+                attached_paths.len(),
+                attached_paths.join(", ")
+            )));
+        }
+        self.checkpoints.begin_turn(user_input);
+        let user_msg = if image_blocks.is_empty() {
+            Message::user(expanded_input)
+        } else {
+            let mut blocks = vec![ContentBlock::text(expanded_input)];
+            blocks.extend(image_blocks);
+            Message::user_with_blocks(blocks)
+        };
+        self.session.append_message(user_msg)?;
+
+        let mut run_usage = TokenUsage::default();
+        let mut final_text = String::new();
+        let mut last_stop = StopReason::Stop;
+
+        if let Some(ref jtx) = json_tx {
+            let _ = jtx.send(JsonStreamEvent::Session {
+                id: self.session.session_id(),
+                cwd: self.cwd.to_string_lossy().to_string(),
+                model: self.active_model.model_id.clone(),
+                provider: self.active_model.provider.clone(),
+            });
+        }
+
+        for _ in 0..self.max_steps {
+            if cancel.is_cancelled() {
+                last_stop = StopReason::Aborted;
+                break;
+            }
+
+            // Drain any background bash completions that finished during prior turns (0 poll turns).
+            self.ingest_completed_bg_jobs(&delta_tx, json_tx.as_ref())
+                .await?;
+
+            // Proactive compaction guard when history exceeds context window reserve.
+            let active_msgs = self.session.active_messages();
+            if estimate_messages_tokens(&active_msgs)
+                > 180_000usize.saturating_sub(self.cfg.context.reserve_tokens)
+            {
+                let _ = self.compact_now(12).await;
+            }
+
+            let req = TurnRequest {
+                session_id: self.session.session_id(),
+                model_id: self.active_model.model_id.clone(),
+                system_prompt: self.system_prompt.clone(),
+                messages: self.session.active_messages(),
+                tools: self.tools.clone(),
+                thinking: self.active_model.thinking,
+                max_tokens: None,
+                transport: self.cfg.transport,
+            };
+
+            if let Some(ref jtx) = json_tx {
+                let _ = jtx.send(JsonStreamEvent::assistant_message_start());
+            }
+
+            let turn = match self
+                .stream_with_quota_fallback(&req, &delta_tx, json_tx.as_ref(), cancel.clone())
+                .await
+            {
+                Ok(t) => t,
+                Err(ProviderError::Cancelled) => {
+                    last_stop = StopReason::Aborted;
+                    break;
+                }
+                Err(e) => {
+                    if let Some(ref jtx) = json_tx {
+                        let _ = jtx.send(JsonStreamEvent::assistant_message_end(
+                            &[],
+                            &TokenUsage::default(),
+                            StopReason::Error,
+                            Some(&e.to_string()),
+                        ));
+                    }
+                    return Err(e.into());
+                }
+            };
+
+            self.telemetry.steps += 1;
+            self.cache_meter
+                .record_with_model(&self.active_model.canonical_key(), &turn.usage);
+            run_usage.add_assign(&turn.usage);
+            last_stop = turn.stop_reason;
+
+            if let Some(ref jtx) = json_tx {
+                let _ = jtx.send(JsonStreamEvent::assistant_message_end(
+                    &turn.message.content,
+                    &turn.usage,
+                    turn.stop_reason,
+                    turn.error_message.as_deref(),
+                ));
+            }
+
+            let tool_calls = turn.message.tool_calls();
+            let text_piece = turn.message.plain_text();
+            if !text_piece.is_empty() {
+                final_text = text_piece;
+            }
+            self.session.append_message(turn.message)?;
+
+            if tool_calls.is_empty() {
+                // Kernel-owned end barrier: never exit with detached background jobs still running!
+                if self.cfg.async_bash.enabled && self.async_bash.active_count().await > 0 {
+                    let _ = delta_tx.send(StreamDelta::Status(
+                        "Waiting for active background bash job(s) before concluding...".into(),
+                    ));
+                    let joined = self.async_bash.join_all_pending().await;
+                    if !joined.is_empty() {
+                        self.telemetry.async_barrier_joins += joined.len();
+                        let needs_followup = self
+                            .record_bg_completions(
+                                &joined,
+                                "kernel_end_barrier",
+                                &delta_tx,
+                                json_tx.as_ref(),
+                            )
+                            .await?;
+                        if needs_followup {
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+
+            // Execute tool calls: batch pure read-only (`read`/`grep`) calls concurrently via `join_all`,
+            // while running mutating (`apply_patch`/`bash`) calls sequentially for deterministic ordering.
+            let all_readonly = tool_calls
+                .iter()
+                .all(|tc| tc.name == "read" || tc.name == "grep");
+
+            if all_readonly && tool_calls.len() > 1 {
+                let results = self
+                    .execute_readonly_batch(&tool_calls, &delta_tx, json_tx.as_ref())
+                    .await;
+                for tr in results {
+                    self.session.append_message(Message::tool_result(tr))?;
+                }
+            } else {
+                for tc in &tool_calls {
+                    if cancel.is_cancelled() {
+                        last_stop = StopReason::Aborted;
+                        break;
+                    }
+                    let tr = self
+                        .execute_single_tool(tc, &delta_tx, json_tx.as_ref(), cancel.clone())
+                        .await;
+                    self.session.append_message(Message::tool_result(tr))?;
+                }
+            }
+        }
+
+        self.shadow_verifier.cancel_current().await;
+        self.checkpoints.commit_turn();
+
+        if let Some(ref jtx) = json_tx {
+            let (shadow_launches, shadow_coalesce_hits) = self.shadow_verifier.stats();
+            let _ = jtx.send(JsonStreamEvent::AgentEnd {
+                steps: self.telemetry.steps,
+                stop_reason: last_stop,
+                usage: run_usage.clone(),
+                shadow_launches,
+                shadow_coalesce_hits,
+            });
+        }
+
+        Ok(KernelRunReport {
+            final_text,
+            stop_reason: last_stop,
+            usage: run_usage,
+            active_model: self.active_model.clone(),
+            telemetry: self.telemetry(),
+        })
+    }
+
+    async fn stream_with_quota_fallback(
+        &mut self,
+        req: &TurnRequest,
+        delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+        json_tx: Option<&mpsc::UnboundedSender<JsonStreamEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<baekji_protocol::AssistantTurn, ProviderError> {
+        let mut effective_req = req.clone();
+        loop {
+            let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
+            let fwd_delta = delta_tx.clone();
+            let fwd_json = json_tx.cloned();
+            let forwarder = tokio::spawn(async move {
+                while let Some(d) = inner_rx.recv().await {
+                    if let Some(ref jtx) = fwd_json {
+                        let (kind, text) = match &d {
+                            StreamDelta::TextDelta(t) => ("text", t.clone()),
+                            StreamDelta::ThinkingDelta(t) => ("thinking", t.clone()),
+                            StreamDelta::ToolCallDelta { args_delta, .. } => {
+                                ("tool_delta", args_delta.clone())
+                            }
+                            _ => ("status", String::new()),
+                        };
+                        if !text.is_empty() {
+                            let _ = jtx.send(JsonStreamEvent::MessageUpdate {
+                                delta: text,
+                                kind: kind.to_string(),
+                            });
+                        }
+                    }
+                    let _ = fwd_delta.send(d);
+                }
+            });
+
+            let res = self
+                .provider
+                .stream_turn(&effective_req, inner_tx, cancel.clone())
+                .await;
+            let _ = forwarder.await;
+
+            match res {
+                Ok(turn) => return Ok(turn),
+                Err(e) if e.is_terminal_quota() => {
+                    if let Some(next_model) = self.next_fallback_model() {
+                        let _ = delta_tx.send(StreamDelta::Status(format!(
+                            "Quota exhausted on {}; falling back to {}",
+                            self.active_model.canonical_key(),
+                            next_model.display_with_thinking()
+                        )));
+                        if let Ok(next_prov) = self.router.build_native_provider(&next_model) {
+                            self.provider.close().await;
+                            self.provider = next_prov;
+                            self.active_model = next_model.clone();
+                            self.telemetry.quota_fallbacks += 1;
+                            effective_req.model_id = next_model.model_id;
+                            effective_req.thinking = next_model.thinking;
+                            continue;
+                        }
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn next_fallback_model(&mut self) -> Option<ModelRef> {
+        while !self.route.fallback_chain.is_empty() {
+            let cand = self.route.fallback_chain.remove(0);
+            if cand.canonical_key() != self.active_model.canonical_key() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    async fn ingest_completed_bg_jobs(
+        &mut self,
+        delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+        json_tx: Option<&mpsc::UnboundedSender<JsonStreamEvent>>,
+    ) -> Result<()> {
+        let completed = self.async_bash.drain_completed().await;
+        if completed.is_empty() {
+            return Ok(());
+        }
+        self.telemetry.async_auto_pushes += completed.len();
+        let _ = self
+            .record_bg_completions(&completed, "auto_push", delta_tx, json_tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn record_bg_completions(
+        &mut self,
+        jobs: &[CompletedBgJob],
+        source: &str,
+        delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+        json_tx: Option<&mpsc::UnboundedSender<JsonStreamEvent>>,
+    ) -> Result<bool> {
+        let mut any_failure_or_unverified = false;
+        let mut parts = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            if !job.result.blocked {
+                self.verify_state.last_bash_exit_code = Some(job.result.exit_code);
+                if job.result.exit_code == 0
+                    && !job.result.timed_out
+                    && !job.result.aborted
+                    && job.edit_seq == self.verify_state.edit_seq
+                {
+                    self.verify_state.unverified_edits = 0;
+                } else if job.result.exit_code != 0 {
+                    any_failure_or_unverified = true;
+                }
+            }
+            parts.push(job.format_push_message());
+        }
+        let combined = parts.join("\n\n");
+        let _ = delta_tx.send(StreamDelta::BackgroundNotice(combined.clone()));
+        if let Some(jtx) = json_tx {
+            let _ = jtx.send(JsonStreamEvent::custom_notice(
+                "ah-bg-bash",
+                &combined,
+                json!({
+                    "source": source,
+                    "bgIds": jobs.iter().map(|j| j.bg_id).collect::<Vec<_>>(),
+                    "exitCodes": jobs.iter().map(|j| j.result.exit_code).collect::<Vec<_>>(),
+                }),
+            ));
+        }
+        self.session
+            .append_message(Message::custom("ah-bg-bash", combined))?;
+        Ok(any_failure_or_unverified || self.verify_state.unverified_edits > 0)
+    }
+
+    fn maybe_expand_skill_command(&self, input: &str) -> Result<String> {
+        let trimmed = input.trim();
+        let Some(rest) = trimmed.strip_prefix("/skill:") else {
+            return Ok(input.to_string());
+        };
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("").trim();
+        let trailing = parts.next().unwrap_or("").trim();
+        let body = self.skills.load_body(name)?;
+        if trailing.is_empty() {
+            Ok(format!("<skill name=\"{name}\">\n{body}\n</skill>"))
+        } else {
+            Ok(format!(
+                "<skill name=\"{name}\">\n{body}\n</skill>\n\n{trailing}"
+            ))
+        }
+    }
+
+    /// Expands `@path` or `@path:start-end` mentions into bounded `<attached_file>` blocks,
+    /// enforcing workspace containment + `assert_readable_target` so `.env*` secrets and
+    /// out-of-workspace paths are never attached.
+    fn maybe_expand_at_mentions(&self, input: &str) -> (String, Vec<String>) {
+        expand_at_mentions(&self.cwd, input, &self.cfg.sandbox.allow_env_templates)
+    }
+}
+
+fn expand_at_mentions(
+    cwd: &Path,
+    input: &str,
+    allow_env_templates: &[String],
+) -> (String, Vec<String>) {
+    const MAX_FILES: usize = 4;
+    const MAX_LINES_PER_FILE: usize = 200;
+    const MAX_BYTES_PER_FILE: usize = 12 * 1024;
+
+    let Ok(canon_cwd) = std::fs::canonicalize(cwd) else {
+        return (input.to_string(), Vec::new());
+    };
+
+    let mut attached_blocks = Vec::new();
+    let mut attached_names = Vec::new();
+
+    for raw_tok in input.split_whitespace() {
+        if attached_names.len() >= MAX_FILES {
+            break;
+        }
+        let Some(after_at) = raw_tok.strip_prefix('@') else {
+            continue;
+        };
+        let cleaned = after_at.trim_end_matches([',', '.', ';', ')', ']', '"', '\'']);
+        if cleaned.is_empty() || cleaned.contains('@') {
+            continue;
+        }
+        let (rel_path, range) = split_optional_line_range(cleaned);
+        if has_image_extension(rel_path)
+            || Path::new(rel_path).is_absolute()
+            || attached_names.iter().any(|n| n == rel_path)
+        {
+            continue;
+        }
+        let candidate = cwd.join(rel_path);
+        let Ok(abs) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !abs.starts_with(&canon_cwd) || !abs.is_file() {
+            continue;
+        }
+        if assert_readable_target(rel_path, &abs, allow_env_templates).is_err() {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&abs) else {
+            continue;
+        };
+
+        let all_lines: Vec<&str> = content.lines().collect();
+        let (start_line, end_line) = match range {
+            Some((s, e)) => {
+                let s1 = s.max(1);
+                let e1 = e.max(s1).min(s1.saturating_add(MAX_LINES_PER_FILE - 1));
+                (s1, e1.min(all_lines.len()))
+            }
+            None => (1, all_lines.len().min(MAX_LINES_PER_FILE)),
+        };
+        let mut snippet = String::new();
+        for (idx, line) in all_lines
+            .iter()
+            .enumerate()
+            .skip(start_line.saturating_sub(1))
+            .take(end_line.saturating_sub(start_line.saturating_sub(1)))
+        {
+            let formatted = format!("{}: {}\n", idx + 1, line);
+            if snippet.len() + formatted.len() > MAX_BYTES_PER_FILE {
+                snippet.push_str("[... truncated at 12KB ...]\n");
+                break;
+            }
+            snippet.push_str(&formatted);
+        }
+        if end_line < all_lines.len() {
+            snippet.push_str(&format!(
+                "[... showing L{start_line}..L{end_line} of {} lines ...]\n",
+                all_lines.len()
+            ));
+        }
+        let range_attr = if range.is_some() {
+            format!(" lines=\"{start_line}-{end_line}\"")
+        } else {
+            String::new()
+        };
+        attached_blocks.push(format!(
+            "<attached_file path=\"{rel_path}\"{range_attr}>\n{snippet}</attached_file>"
+        ));
+        attached_names.push(rel_path.to_string());
+    }
+
+    if attached_blocks.is_empty() {
+        (input.to_string(), Vec::new())
+    } else {
+        (
+            format!("{input}\n\n{}", attached_blocks.join("\n\n")),
+            attached_names,
+        )
+    }
+}
+
+fn split_optional_line_range(s: &str) -> (&str, Option<(usize, usize)>) {
+    if let Some((path, range_str)) = s.rsplit_once(':')
+        && let Some((a, b)) = range_str.split_once('-')
+        && let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
+    {
+        return (path, Some((start, end)));
+    }
+    (s, None)
+}
+
+fn has_image_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Extracts up to 4 valid image attachments from `@path.png` mentions or drag-and-drop paths
+/// (`/path/to/shot.png`, `file:///...`, `'...'`). Enforces magic-byte verification, 5MB cap,
+/// and `assert_readable_target` so spoofed or secret files are never attached.
+fn extract_attached_images(
+    cwd: &Path,
+    input: &str,
+    allow_env_templates: &[String],
+) -> (Vec<ContentBlock>, Vec<String>) {
+    const MAX_IMAGES: usize = 4;
+    const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+    let mut blocks = Vec::new();
+    let mut names = Vec::new();
+    let mut seen_paths: Vec<PathBuf> = Vec::new();
+
+    for raw_tok in split_shell_like_tokens(input) {
+        if blocks.len() >= MAX_IMAGES {
+            break;
+        }
+        let cleaned = raw_tok
+            .trim_matches(['"', '\'', '(', ')', '[', ']', ',', ';'])
+            .trim();
+        let (is_at_mention, path_str) = if let Some(after_at) = cleaned.strip_prefix('@') {
+            (true, after_at)
+        } else {
+            (false, cleaned)
+        };
+        let path_str = path_str.strip_prefix("file://").unwrap_or(path_str);
+        if path_str.is_empty() || !has_image_extension(path_str) {
+            continue;
+        }
+        let normalized_path = normalize_wsl_windows_path(path_str);
+        let path_str = normalized_path.as_str();
+        if !is_at_mention
+            && !path_str.starts_with('/')
+            && !path_str.starts_with("./")
+            && !path_str.starts_with("~/")
+        {
+            continue;
+        }
+        let expanded_home: PathBuf = if let Some(rest) = path_str.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(path_str))
+        } else {
+            PathBuf::from(path_str)
+        };
+        let candidate = if expanded_home.is_absolute() {
+            expanded_home
+        } else {
+            cwd.join(&expanded_home)
+        };
+        let Ok(abs) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !abs.is_file() || seen_paths.contains(&abs) {
+            continue;
+        }
+        if assert_readable_target(path_str, &abs, allow_env_templates).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        let Some(mime) = sniff_image_mime(&bytes) else {
+            continue;
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let label = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path_str)
+            .to_string();
+        blocks.push(ContentBlock::image(mime, b64));
+        names.push(label);
+        seen_paths.push(abs);
+    }
+
+    (blocks, names)
+}
+
+fn normalize_wsl_windows_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = raw[3..].replace('\\', "/");
+        return format!("/mnt/{drive}/{rest}");
+    }
+    raw.to_string()
+}
+
+/// Splits prompt text into tokens while keeping quoted drag-and-drop paths with spaces intact.
+fn split_shell_like_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '\\' => {
+                if let Some(&next) = chars.peek()
+                    && next == ' '
+                {
+                    cur.push(' ');
+                    chars.next();
+                } else {
+                    cur.push(ch);
+                }
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use baekji_protocol::{AssistantTurn, ContentBlock, ProfilesConfig, Role};
+    use baekji_providers::AuthStore;
+    use std::collections::VecDeque;
+
+    struct ScriptedProvider {
+        turns: Mutex<VecDeque<Result<AssistantTurn, ProviderError>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(turns: Vec<Result<AssistantTurn, ProviderError>>) -> Self {
+            Self {
+                turns: Mutex::new(turns.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl NativeProvider for ScriptedProvider {
+        fn provider_id(&self) -> &str {
+            "mock"
+        }
+        fn supports_openai_lark_grammar(&self, _model_id: &str) -> bool {
+            false
+        }
+        async fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _delta_tx: mpsc::UnboundedSender<StreamDelta>,
+            _cancel: CancellationToken,
+        ) -> Result<AssistantTurn, ProviderError> {
+            self.turns
+                .lock()
+                .await
+                .pop_front()
+                .expect("scripted turn available")
+        }
+    }
+
+    struct DummyEval;
+    #[async_trait]
+    impl DelegatedEvaluator for DummyEval {
+        async fn evaluate_diff(
+            &self,
+            _cwd: &Path,
+            _spec: &str,
+            _diff: &str,
+            _verify: &str,
+            _tx: mpsc::UnboundedSender<EvalStreamEvent>,
+            _cancel: CancellationToken,
+        ) -> Result<EvalVerdict, ProviderError> {
+            Ok(EvalVerdict {
+                passed: true,
+                summary: "VERDICT: PASS".into(),
+                raw_output: "VERDICT: PASS".into(),
+                model: "opus".into(),
+            })
+        }
+    }
+
+    fn mk_turn(content: Vec<ContentBlock>, stop_reason: StopReason) -> AssistantTurn {
+        let usage = TokenUsage {
+            input: 100,
+            output: 20,
+            reasoning: 0,
+            cache_read: 900,
+            cache_write: 0,
+        };
+        AssistantTurn {
+            message: Message {
+                role: Role::Assistant,
+                content,
+                tool_result: None,
+                custom_type: None,
+                usage: Some(usage.clone()),
+                stop_reason: Some(stop_reason),
+                response_id: None,
+                timestamp_ms: 0,
+            },
+            usage,
+            stop_reason,
+            response_id: None,
+            error_message: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn kernel_end_barrier_joins_detached_bash_and_shadow_coalesces() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("app.py"), "x = 1\n").unwrap();
+
+        let mut cfg = HarnessConfig::default();
+        cfg.async_bash.enabled = true;
+        cfg.async_bash.detach_floor_ms = 120;
+        cfg.shadow_verify.enabled = true;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let profiles = ProfilesConfig::load(root.join("examples/profiles.yaml")).unwrap();
+        let router = Arc::new(SubscriptionRouter::new(
+            cfg.clone(),
+            profiles,
+            AuthStore::new(tmp.path().join("auth.json")),
+        ));
+        let route = router
+            .resolve_initial_route(
+                Some("multi"),
+                Some("openai-codex/gpt-6.2-sol#medium"),
+                false,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+
+        let test_cmd = "pytest --version >/dev/null 2>&1 || true; echo TEST_GREEN";
+        let patch = "*** Begin Patch\n*** Update File: app.py\n@@\n-x = 1\n+x = 2\n*** End Patch";
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Turn 1: baseline read-only test (teaches ShadowVerifier the command).
+            Ok(mk_turn(
+                vec![ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": test_cmd }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                StopReason::ToolUse,
+            )),
+            // Turn 2: apply_patch -> triggers ShadowVerifier prefetch!
+            Ok(mk_turn(
+                vec![ContentBlock::ToolCall {
+                    id: "c2".into(),
+                    name: "apply_patch".into(),
+                    arguments: json!({ "patch": patch }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                StopReason::ToolUse,
+            )),
+            // Turn 3: agent runs exact same test -> ShadowVerifier coalesces!
+            Ok(mk_turn(
+                vec![ContentBlock::ToolCall {
+                    id: "c3".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": test_cmd }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                StopReason::ToolUse,
+            )),
+            // Turn 4: slow bash (>120ms) detaches into background.
+            Ok(mk_turn(
+                vec![ContentBlock::ToolCall {
+                    id: "c4".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "sleep 0.3 && echo BG_OK" }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                StopReason::ToolUse,
+            )),
+            // Turn 5: model tries to finish while bg-1 is running -> kernel barrier joins cleanly!
+            Ok(mk_turn(
+                vec![ContentBlock::text("All done!")],
+                StopReason::Stop,
+            )),
+        ]));
+
+        let sess = SessionTree::create(
+            tmp.path().join("sess.jsonl"),
+            &tmp.path().to_string_lossy(),
+            "openai-codex/gpt-6.2-sol",
+        )
+        .unwrap();
+
+        let mut kernel = AgentKernel::with_provider(
+            tmp.path().to_path_buf(),
+            cfg,
+            router,
+            route.clone(),
+            route.active_model,
+            provider,
+            Arc::new(DummyEval),
+            sess,
+        )
+        .unwrap();
+
+        let (dtx, _drx) = mpsc::unbounded_channel();
+        let (jtx, mut jrx) = mpsc::unbounded_channel();
+        let report = kernel
+            .run_prompt("update app.py", dtx, Some(jtx), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(report.final_text, "All done!");
+        assert_eq!(report.telemetry.async_detaches, 1);
+        assert_eq!(report.telemetry.async_barrier_joins, 1);
+        assert_eq!(report.telemetry.shadow_launches, 1);
+        assert_eq!(report.telemetry.shadow_coalesce_hits, 1);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("app.py")).unwrap(),
+            "x = 2\n"
+        );
+
+        let mut saw_agent_end = false;
+        while let Ok(ev) = jrx.try_recv() {
+            if matches!(ev, JsonStreamEvent::AgentEnd { .. }) {
+                saw_agent_end = true;
+            }
+        }
+        assert!(saw_agent_end);
+    }
+
+    #[tokio::test]
+    async fn falls_back_on_terminal_429_quota_exhaustion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = HarnessConfig::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let profiles = ProfilesConfig::load(root.join("examples/profiles.yaml")).unwrap();
+        let router = Arc::new(SubscriptionRouter::new(
+            cfg.clone(),
+            profiles,
+            AuthStore::new(tmp.path().join("auth.json")),
+        ));
+        let mut route = router
+            .resolve_initial_route(
+                Some("multi"),
+                Some("opencode-go/deepseek-v4.1-flash#high"),
+                false,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        // Point fallback to local OpenAI-compatible server so build_native_provider succeeds without real API keys.
+        route.fallback_chain = vec![ModelRef::parse("local/qwen-coder#medium").unwrap()];
+
+        let quota_err = ProviderError::classify_http(
+            "opencode-go",
+            429,
+            "GoUsageLimitError: monthly limit reached",
+        );
+        assert!(quota_err.is_terminal_quota());
+
+        let provider = Arc::new(ScriptedProvider::new(vec![Err(quota_err)]));
+        let sess = SessionTree::create(
+            tmp.path().join("sess.jsonl"),
+            &tmp.path().to_string_lossy(),
+            "opencode-go/deepseek-v4.1-flash",
+        )
+        .unwrap();
+
+        let mut kernel = AgentKernel::with_provider(
+            tmp.path().to_path_buf(),
+            cfg,
+            router,
+            route.clone(),
+            route.active_model,
+            provider,
+            Arc::new(DummyEval),
+            sess,
+        )
+        .unwrap();
+
+        let (dtx, _drx) = mpsc::unbounded_channel();
+        // First turn triggers terminal 429 -> switches active_model to fallback before failing to connect to localhost:8080.
+        let _ = kernel
+            .run_prompt("hi", dtx, None, CancellationToken::new())
+            .await;
+        assert_eq!(kernel.active_model().provider, "local");
+        assert_eq!(kernel.telemetry().quota_fallbacks, 1);
+    }
+
+    #[test]
+    fn expands_at_file_safely_and_blocks_env_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("src.txt"), "line1\nline2\nline3\n").unwrap();
+        std::fs::write(tmp.path().join(".env"), "API_KEY=super-secret-value\n").unwrap();
+        let cfg = HarnessConfig::default();
+
+        let (expanded, attached) = expand_at_mentions(
+            tmp.path(),
+            "inspect @src.txt:2-3 and @.env please",
+            &cfg.sandbox.allow_env_templates,
+        );
+        assert_eq!(attached, vec!["src.txt".to_string()]);
+        assert!(expanded.contains("<attached_file path=\"src.txt\" lines=\"2-3\">"));
+        assert!(expanded.contains("2: line2"));
+        assert!(expanded.contains("3: line3"));
+        assert!(!expanded.contains("1: line1"));
+        // `.env` MUST NEVER be read or leaked into prompt text!
+        assert!(!expanded.contains("super-secret-value"));
+        assert!(!expanded.contains("<attached_file path=\".env\""));
+    }
+
+    #[test]
+    fn attaches_valid_png_images_and_rejects_spoofed_text_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Minimal valid PNG signature + header bytes
+        let png_bytes = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        let real_png = tmp.path().join("shot.png");
+        let fake_png = tmp.path().join("fake.png");
+        std::fs::write(&real_png, png_bytes).unwrap();
+        std::fs::write(&fake_png, "not actually a png, secret=123").unwrap();
+        let cfg = HarnessConfig::default();
+
+        // Both `@shot.png` and drag-and-drop absolute path deduplicate cleanly; spoofed text is rejected.
+        let prompt = format!("check @shot.png and '{}' and @fake.png", real_png.display());
+        let (blocks, names) =
+            extract_attached_images(tmp.path(), &prompt, &cfg.sandbox.allow_env_templates);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(names, vec!["shot.png".to_string()]);
+        assert_eq!(
+            normalize_wsl_windows_path(r"C:\Users\jake\Pictures\shot.png"),
+            "/mnt/c/Users/jake/Pictures/shot.png"
+        );
+        match &blocks[0] {
+            ContentBlock::Image {
+                media_type,
+                data_base64,
+            } => {
+                assert_eq!(media_type, "image/png");
+                assert!(!data_base64.is_empty());
+            }
+            other => panic!("expected Image block, got {other:?}"),
+        }
+    }
+}

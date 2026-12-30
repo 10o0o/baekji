@@ -1,0 +1,291 @@
+use crate::messages::Message;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHeader {
+    pub session_id: String,
+    pub cwd: String,
+    pub model: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionEntryKind {
+    Header(SessionHeader),
+    Message {
+        message: Message,
+    },
+    Compaction {
+        summary: String,
+        dropped_count: usize,
+    },
+    Label {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionEntry {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub timestamp_ms: i64,
+    #[serde(flatten)]
+    pub kind: SessionEntryKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionTree {
+    path: PathBuf,
+    entries: Vec<SessionEntry>,
+    index: HashMap<String, usize>,
+    leaf_id: Option<String>,
+}
+
+impl SessionTree {
+    pub fn create(path: impl AsRef<Path>, cwd: &str, model: &str) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let session_id = Uuid::now_v7().to_string();
+        let header = SessionHeader {
+            session_id,
+            cwd: cwd.to_string(),
+            model: model.to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let mut tree = Self {
+            path,
+            entries: Vec::new(),
+            index: HashMap::new(),
+            leaf_id: None,
+        };
+        tree.append(SessionEntryKind::Header(header))?;
+        Ok(tree)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read session {}", path.display()))?;
+        let mut entries = Vec::new();
+        let mut index = HashMap::new();
+        let mut leaf_id = None;
+        for (i, line) in raw.lines().enumerate() {
+            let s = line.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let entry: SessionEntry = serde_json::from_str(s)
+                .with_context(|| format!("corrupt session jsonl at line {}", i + 1))?;
+            leaf_id = Some(entry.id.clone());
+            index.insert(entry.id.clone(), entries.len());
+            entries.push(entry);
+        }
+        Ok(Self {
+            path,
+            entries,
+            index,
+            leaf_id,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn leaf_id(&self) -> Option<&str> {
+        self.leaf_id.as_deref()
+    }
+
+    pub fn session_id(&self) -> String {
+        for e in &self.entries {
+            if let SessionEntryKind::Header(h) = &e.kind {
+                return h.session_id.clone();
+            }
+        }
+        "session-unknown".to_string()
+    }
+
+    pub fn entries(&self) -> &[SessionEntry] {
+        &self.entries
+    }
+
+    pub fn append(&mut self, kind: SessionEntryKind) -> Result<String> {
+        let id = Uuid::now_v7().to_string();
+        let entry = SessionEntry {
+            id: id.clone(),
+            parent_id: self.leaf_id.clone(),
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            kind,
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("failed to append session {}", self.path.display()))?;
+        let serialized = serde_json::to_string(&entry)?;
+        writeln!(file, "{serialized}")?;
+        self.index.insert(id.clone(), self.entries.len());
+        self.entries.push(entry);
+        self.leaf_id = Some(id.clone());
+        Ok(id)
+    }
+
+    pub fn append_message(&mut self, message: Message) -> Result<String> {
+        self.append(SessionEntryKind::Message { message })
+    }
+
+    pub fn append_compaction(&mut self, summary: String, dropped_count: usize) -> Result<String> {
+        self.append(SessionEntryKind::Compaction {
+            summary,
+            dropped_count,
+        })
+    }
+
+    /// Switches active branch head to `target_id` (enabling `/fork` and `/tree` navigation).
+    pub fn fork_to(&mut self, target_id: &str) -> Result<()> {
+        if !self.index.contains_key(target_id) {
+            bail!("unknown session entry id '{target_id}'");
+        }
+        self.leaf_id = Some(target_id.to_string());
+        Ok(())
+    }
+
+    /// Rewinds the active branch to the entry immediately before the most recent `User` message,
+    /// returning that user prompt text (stripped of auto-attached `<attached_file>` blocks).
+    pub fn rewind_last_user_turn(&mut self) -> Option<String> {
+        let mut cursor = self.leaf_id.as_deref();
+        while let Some(id) = cursor {
+            let &idx = self.index.get(id)?;
+            let entry = &self.entries[idx];
+            if let SessionEntryKind::Message { message } = &entry.kind
+                && message.role == crate::messages::Role::User
+            {
+                let raw = message.plain_text();
+                let clean = raw
+                    .split("\n\n<attached_file ")
+                    .next()
+                    .unwrap_or(&raw)
+                    .trim()
+                    .to_string();
+                self.leaf_id = entry.parent_id.clone();
+                return Some(clean);
+            }
+            cursor = entry.parent_id.as_deref();
+        }
+        None
+    }
+
+    /// Reconstructs the linear conversation history from root (or latest CompactionEntry) to current leaf.
+    pub fn active_messages(&self) -> Vec<Message> {
+        let mut chain = Vec::new();
+        let mut cursor = self.leaf_id.as_deref();
+        while let Some(id) = cursor {
+            if let Some(&idx) = self.index.get(id) {
+                let entry = &self.entries[idx];
+                chain.push(entry);
+                cursor = entry.parent_id.as_deref();
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+
+        let start_idx = chain
+            .iter()
+            .rposition(|e| matches!(e.kind, SessionEntryKind::Compaction { .. }))
+            .unwrap_or(0);
+
+        let mut msgs = Vec::new();
+        for entry in &chain[start_idx..] {
+            match &entry.kind {
+                SessionEntryKind::Message { message } => msgs.push(message.clone()),
+                SessionEntryKind::Compaction { summary, .. } => {
+                    msgs.push(Message::custom(
+                        "compaction_summary",
+                        format!("<compacted_history>\n{summary}\n</compacted_history>"),
+                    ));
+                }
+                SessionEntryKind::Header(_) | SessionEntryKind::Label { .. } => {}
+            }
+        }
+        msgs
+    }
+
+    pub fn format_tree_summary(&self) -> String {
+        let mut lines = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            let active = if self.leaf_id.as_deref() == Some(e.id.as_str()) {
+                "*"
+            } else {
+                " "
+            };
+            let short_id = &e.id[..e.id.len().min(8)];
+            let parent = e
+                .parent_id
+                .as_deref()
+                .map(|p| &p[..p.len().min(8)])
+                .unwrap_or("root");
+            let desc = match &e.kind {
+                SessionEntryKind::Header(h) => format!("header model={}", h.model),
+                SessionEntryKind::Message { message } => {
+                    let preview: String = message.plain_text().chars().take(48).collect();
+                    format!("{:?}: {}", message.role, preview.replace('\n', " "))
+                }
+                SessionEntryKind::Compaction { dropped_count, .. } => {
+                    format!("compaction (dropped {dropped_count})")
+                }
+                SessionEntryKind::Label { name } => format!("label: {name}"),
+            };
+            lines.push(format!("{active} #{i:02} {short_id} <- {parent} | {desc}"));
+        }
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_branch_fork_and_compaction_replay() {
+        let dir = std::env::temp_dir().join(format!("ah-sess-{}", Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        let mut tree = SessionTree::create(&path, "/tmp", "openai-codex/gpt-6.2-sol").unwrap();
+        let m1 = tree.append_message(Message::user("first")).unwrap();
+        let _m2 = tree.append_message(Message::user("branch-a")).unwrap();
+        tree.fork_to(&m1).unwrap();
+        tree.append_message(Message::user("branch-b")).unwrap();
+
+        let reloaded = SessionTree::load(&path).unwrap();
+        let msgs = reloaded.active_messages();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].plain_text(), "first");
+        assert_eq!(msgs[1].plain_text(), "branch-b");
+
+        let mut tree2 = reloaded;
+        tree2
+            .append_compaction("summary of earlier turns".into(), 2)
+            .unwrap();
+        tree2
+            .append_message(Message::user("after-compact"))
+            .unwrap();
+        let msgs2 = tree2.active_messages();
+        assert_eq!(msgs2.len(), 2);
+        assert!(msgs2[0].plain_text().contains("summary of earlier turns"));
+        assert_eq!(msgs2[1].plain_text(), "after-compact");
+
+        let rewound = tree2.rewind_last_user_turn().unwrap();
+        assert_eq!(rewound, "after-compact");
+        assert_eq!(tree2.active_messages().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+}

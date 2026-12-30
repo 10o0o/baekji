@@ -1,0 +1,16 @@
+[package]
+name = "baekji-protocol"
+description = "Protocol types, config schemas, and JSONL session tree for baekji"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+uuid.workspace = true

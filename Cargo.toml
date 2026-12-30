@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/baekji-protocol",
+    "crates/baekji-providers",
+    "crates/baekji-tools",
+    "crates/baekji-core",
+    "crates/baekji",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/10o0o/baekji"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "6"
+eventsource-stream = "0.2"
+futures = "0.3"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+landlock = "0.4"
+rand = "0.8"
+ratatui = "0.29"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "zstd"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "signal", "net", "fs"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+unicode-width = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+xxhash-rust = { version = "0.8", features = ["xxh32"] }
+
+baekji-protocol = { path = "crates/baekji-protocol", version = "0.0.1" }
+baekji-providers = { path = "crates/baekji-providers", version = "0.0.1" }
+baekji-tools = { path = "crates/baekji-tools", version = "0.0.1" }
+baekji-core = { path = "crates/baekji-core", version = "0.0.1" }

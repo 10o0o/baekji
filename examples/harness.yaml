@@ -1,0 +1,41 @@
+schema_version: 1
+default_profile: "default"
+transport: "auto"
+bash_timeout_sec: 120
+async_bash:
+  enabled: true
+  detach_floor_ms: 15000
+shadow_verify:
+  enabled: false
+output_slicer:
+  max_lines: 200
+  max_bytes: 24576
+  head_ratio: 0.3334
+  pass_quiet_tail_lines: 20
+context:
+  inject_cold_repo_map: true
+  repo_map_max_entries: 40
+  inject_project_instructions: true
+  enable_duplicate_read_guard: true
+  enable_hashline_read: false
+  enable_fatal_syntax_check: true
+  reserve_tokens: 24576
+peak_routing:
+  enabled: false
+  timezone: "Asia/Seoul"
+  weekday_windows:
+    - "10:00-13:00"
+    - "15:00-19:00"
+sandbox:
+  enable_landlock: false
+  approval_mode: "auto-edit"
+  allow_env_templates:
+    - ".env.example"
+    - ".env.sample"
+    - ".env.template"
+catalog:
+  auto_refresh_hours: 24
+  thinking_overrides:
+    "openai-codex/*": ["low", "medium", "high", "xhigh", "max"]
+    "*deepseek*": ["off", "low", "high", "max"]
+    "anthropic/*": ["off", "low", "high", "max"]

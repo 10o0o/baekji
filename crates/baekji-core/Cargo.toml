@@ -1,0 +1,27 @@
+[package]
+name = "baekji-core"
+description = "Core agent loop, async bash, approval gates, checkpoints, and hooks for baekji"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+futures.workspace = true
+baekji-protocol.workspace = true
+baekji-providers.workspace = true
+baekji-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true

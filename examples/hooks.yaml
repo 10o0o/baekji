@@ -1,0 +1,11 @@
+# Opt-in zero-token shell hooks.
+# Place at ~/.config/baekji/hooks.yaml (global) or <repo>/.baekji/hooks.yaml (per-repo).
+# Environment variables provided:
+#   pre_tool : BAEKJI_HOOK_EVENT, BAEKJI_TOOL_NAME, BAEKJI_TOOL_SUMMARY
+#   post_edit: BAEKJI_HOOK_EVENT, BAEKJI_TOOL_NAME, BAEKJI_CHANGED_FILES, BAEKJI_TARGET_PATH
+
+pre_tool: []
+post_edit:
+  - path_glob: "*.rs"
+    command: "rustfmt --edition 2024 \"$BAEKJI_TARGET_PATH\""
+    timeout_sec: 15
