@@ -21,18 +21,56 @@ A good harness should feel like clean paper under good ink. It should boot insta
 - **Built for real terminal work:** Smooth streaming Markdown with live column-aligned tables, inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), safe-by-default `auto-edit` approvals, `/undo` & `/rewind`, branching `.jsonl` sessions, opt-in zero-token shell hooks, and native terminal drag-to-copy enabled by default.
 - **Deliberately left out:** No sprawling plugin runtime, no 15k-token prompt tax, no Node.js or Python dependency, and no reading tokens from other tools' config directories.
 
-## By the Numbers
+## Benchmarks
 
-Measured on Linux `x86_64` with the default release build (`cargo build --release --bin baekji`):
+All numbers below were measured on the same Linux `x86_64` host inside isolated `bwrap` + Docker cleanrooms with zero cherry-picking, 3-layer anti-reward-hacking isolation (blocking GitHub/HuggingFace/benchmark hosts during agent execution), and deterministic test oracles. Raw per-run traces, rejected experiments, and the official [Harbor](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) adapter (`1,605` cumulative cleanroom trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
-| Metric | `baekji` | Notes |
-| :--- | :--- | :--- |
-| **CLI startup** | **`~4.2 ms`** | 10-run median of `baekji --version` (`3.3–7.4 ms`) |
-| **Peak memory (RSS)** | **`~7.2 MB`** | Measured via `/usr/bin/time -f "%MKB"` |
-| **Binary size** | **`10.9 MB`** | Single stripped Rust binary (`lto = "thin"`, `strip = "symbols"`) |
-| **Built-in tools** | **`4`** | `read`, in-process `grep`, `bash`, `apply_patch` |
-| **System prompt tax** | **`< 1,000` tokens** | Frozen minimal rules + 4 compact tool schemas |
-| **Runtime dependencies** | **`0`** | No Node.js, Python, or external `rg` binary required |
+### 1. Footprint & 1-Turn Prompt Tax (4 Harnesses)
+
+Measured via `bench/run_footprint_bench.py` (`--version` 15-run median, `/usr/bin/time -f "%M"` cold peak RSS, and minimal 1-turn input tokens for `"Reply with ONLY OK. Do not run any tools."` in an empty Git repo):
+
+![4-Way Harness Footprint and 1-Turn Prompt Tax](docs/assets/footprint-prompt-tax.svg)
+
+| Harness | Runtime Stack | Cold Start (Median / p95) | Cold Peak RSS | Install Size (Binary) | External Runtimes / npm | 1-Turn Prompt Tax (DeepSeek / GPT-6.2) |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: |
+| **`baekji`** (`0.0.1`) | Native Rust (ELF) | **`2.1 ms`** / `4.6 ms` | **`6.9 MB`** | **`10.9 MB`** (`10.9 MB`) | `0` / `0` | **`1,202`** / **`985`** tok (`1.00x`) |
+| `opencode` (`v2.6.7`) | Bundled Bun/JS ELF | `48.9 ms` / `66.5 ms` | `84.5 MB` | `258.7 MB` (`258.7 MB`) | `0` / `0` | `5,459` tok (`4.54x`) / — |
+| `codex-cli` (`0.180.0`) | Node launcher + Rust/musl | `75.9 ms` / `92.5 ms` | `59.1 MB` | `416.2 MB` (`302.7 MB`) | `1` (Node) / `1` | — / `12,067` tok (`12.25x`) |
+| `dsh` (`0.4.0-rc.2`) | Node.js + npm tree | `117.9 ms` / `135.2 ms` | `77.5 MB` | `738.8 MB` (`0.0 MB`) | `1` (Node) / `824` | `5,063` tok (`4.21x`) / — |
+
+### 2. Head-to-Head vs. First-Party Official Harnesses
+
+To avoid inflated comparisons against weak baselines, each model is benchmarked directly against its own vendor's first-party CLI harness (`Codex CLI` for GPT-6.2/6.3, `@deepseek-ai/dsh` for DeepSeek V4.1 Flash):
+
+![Cost vs Solve-Rate Pareto Frontier](docs/assets/pareto-efficiency.svg)
+
+#### GPT-6.2 Sol `#medium` (`baekji` vs. Stock `Codex CLI 0.180.0`)
+
+| Suite | Tasks (Runs) | `baekji` Pass | `Codex CLI` Pass | Peak Context Delta | Cost Delta | Notes |
+| :--- | :---: | :---: | :---: | ---: | ---: | :--- |
+| **Hard-9 Discriminating** (`exp19`: Senior-SWE · TB-2.0 · FB) | `9` (`18`) | `5/9` (`55.6%`) | `5/9` (`55.6%`) | **`-42.2%`** | **`-36.1%`** | `-50.2%` cost on common PASSes |
+| **Fullstack 3-Layer Invariants v2** (`exp22`) | `4` (`8`) | `4/4` (`100%`) | `4/4` (`100%`) | **`-53.7%`** | **`-28.6%`** | `-7.0%` wall-clock, `-26.7%` steps |
+| **Rust Target Validation** (`exp23`: FFI · `unsafe` · lifetimes) | `3` (`6`) | `3/3` (`100%`) | `3/3` (`100%`) | **`-56.3%`** | **`-23.0%`** | `56x` lower fixed overhead |
+| **L1 Behavioral Micro-Evals** (`k=1`, serial) | `6` (`12`) | `6/6` (`100%`) | `6/6` (`100%`) | **`-86.5%`** | **`-62.2%`** | `-26.7%` wall-clock (`95.7s` vs `130.7s`) |
+| **L3 3-Turn Evolving Session** (`--session` vs `codex exec resume`) | `3` turns (`6`) | `3/3` (`100%`) | `3/3` (`100%`) | **`-51.6%`** | **`-11.0%`** | `24.2k` vs `50.0k` T3 peak (`$0.231` vs `$0.259`)* |
+| **Extreme Unsolved-3** (`turborepo` · `gitea` · `torch-pp`) | `3` (`6`) | `0/3` (exact tie) | `0/3` (exact tie) | **`-34.1%`** | **`-27.9%`** | Identical sub-test scores (`1/3`, `2/7`, `0/1`) |
+
+*\*`codex exec resume` emits cumulative thread usage in `turn.completed`; comparisons use the exact final session total.*
+
+#### DeepSeek V4.1 Flash `#high` (`baekji` vs. Official `@deepseek-ai/dsh 0.4.0-rc.2`)
+
+| Suite | Scope | `baekji` Pass | Official `dsh` Pass | McNemar `p` | Wall-Clock Delta | Peak Context Delta | Cost Delta |
+| :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: |
+| **Senior SWE-bench Full-25** (`exp30`) | Unfiltered `25/25` (`50` runs) | `8/25` (`32.0%`) | `9/25` (`36.0%`) | `1.000` | **`-12.1%`** | **`-36.9%`** | `+3.8%` |
+| **SWE-bench-Live Core-12** (`exp31a`) | Post-cutoff PRs `12/12` (`24` runs) | `4/12` (`33.3%`) | `5/12` (`41.7%`) | `1.000` | `+41.8%` | **`-2.3%`** | `+21.0%` |
+| **Terminal-Bench 2.0 Prefix-40** (`exp32`) | Unfiltered `40/88` (`80` runs, 7h cap) | `28/40` (`70.0%`) | `29/40` (`72.5%`) | `1.000` | **`-4.1%`** | **`-13.2%`** | **`-9.7%`** |
+| **Combined Unfiltered Full-Split** | **`77` tasks (`154` sealed runs)** | **`40/77` (`51.9%`)** | **`43/77` (`55.8%`)** | **All `1.000`** | **`-5.3%`** | **`-26.9%`** | `+1.7%` |
+| **L1 Repeated Reliability (`k=3`)** (`exp31b`) | `6` scenarios × 3 (`36` runs) | **`18/18` (`pass^3 100%`)** | `13/18` (`4` HTTP 429 crashes) | — | — | **`-59.1%`** | — |
+| **L3 3-Turn Evolving Session** (`exp29`) | `3` turns (`6` runs) | `3/3` (`100%`) | `3/3` (`100%`) | — | **`-31.3%`** | **`-35.5%`** | **`-37.0%`** |
+
+**Honest trade-off note:** Across the 77 unfiltered public tasks, `baekji` matches DeepSeek's 824-package first-party harness within statistical noise (`p = 1.000` on every suite) while cutting peak context by `26.9%` and total runtime by `5.3%`. On all four `Senior SWE-bench` tasks where `dsh` passed alone, `baekji` hit its default `--max-steps 120` limit while keeping context around `105k` (vs. `dsh`'s `179k–217k`), pointing to a clear knob (`--max-steps`) for deep monorepo investigations.
+
+These empirical findings align with UC Berkeley's *HarnessTax* (`arXiv:2612.05657`) thesis: heavy prompt/tool layers and multi-agent coordination often add `2–5x` fixed overhead without reliably lifting solve rates. Full raw traces, aborted/rejected feature ablations (`ShadowVerifier`, sub-15s async detach, automatic `/plan`, local `codemode`), and third-party Harbor reproduction scripts live in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ## Quick Start
 
