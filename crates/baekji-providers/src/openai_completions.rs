@@ -60,6 +60,16 @@ impl OpenAiCompletionsProvider {
             if is_deepseek {
                 let enabled = !matches!(thinking, ThinkingLevel::Off);
                 body["thinking"] = json!({ "type": if enabled { "enabled" } else { "disabled" } });
+                if enabled {
+                    let effort = match thinking {
+                        ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                        ThinkingLevel::Medium => "medium",
+                        ThinkingLevel::High => "high",
+                        ThinkingLevel::Xhigh | ThinkingLevel::Max => "max",
+                        ThinkingLevel::Off => unreachable!(),
+                    };
+                    body["reasoning_effort"] = json!(effort);
+                }
             } else if !matches!(thinking, ThinkingLevel::Off) {
                 body["reasoning_effort"] = json!(thinking.as_str());
             }
@@ -103,12 +113,22 @@ impl NativeProvider for OpenAiCompletionsProvider {
         };
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
+            let retry_after_ms = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|secs| secs.saturating_mul(1_000).min(60_000));
             let text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::classify_http(
-                &self.provider_id,
-                status,
-                &text,
-            ));
+            let mut err = ProviderError::classify_http(&self.provider_id, status, &text);
+            if let ProviderError::RateLimited {
+                retry_after_ms: ref mut slot,
+                ..
+            } = err
+            {
+                *slot = retry_after_ms;
+            }
+            return Err(err);
         }
 
         let mut sse = resp.bytes_stream().eventsource();
@@ -409,5 +429,36 @@ mod tests {
         assert_eq!(parts[0]["type"], "text");
         assert_eq!(parts[1]["type"], "image_url");
         assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,BBBB");
+    }
+
+    #[test]
+    fn sets_deepseek_thinking_and_reasoning_effort_levels() {
+        let prov =
+            OpenAiCompletionsProvider::new("opencode-go", "https://example.invalid", "k", true);
+        let make_req = |level: ThinkingLevel| TurnRequest {
+            session_id: "s1".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            system_prompt: "sys".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            thinking: Some(level),
+            max_tokens: None,
+            transport: baekji_protocol::TransportMode::Auto,
+        };
+
+        let off = prov.build_request_body(&make_req(ThinkingLevel::Off));
+        assert_eq!(off["thinking"]["type"], "disabled");
+        assert!(off.get("reasoning_effort").is_none());
+
+        for (lvl, expected) in [
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Xhigh, "max"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            let body = prov.build_request_body(&make_req(lvl));
+            assert_eq!(body["thinking"]["type"], "enabled");
+            assert_eq!(body["reasoning_effort"], expected);
+        }
     }
 }

@@ -689,7 +689,9 @@ impl AgentKernel {
         json_tx: Option<&mpsc::UnboundedSender<JsonStreamEvent>>,
         cancel: CancellationToken,
     ) -> Result<baekji_protocol::AssistantTurn, ProviderError> {
+        const MAX_RATE_LIMIT_RETRIES: u32 = 4;
         let mut effective_req = req.clone();
+        let mut rate_limit_retries: u32 = 0;
         loop {
             let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
             let fwd_delta = delta_tx.clone();
@@ -742,6 +744,22 @@ impl AgentKernel {
                         }
                     }
                     return Err(e);
+                }
+                Err(ProviderError::RateLimited { retry_after_ms, .. })
+                    if rate_limit_retries < MAX_RATE_LIMIT_RETRIES =>
+                {
+                    let delay_ms = retry_after_ms
+                        .unwrap_or_else(|| 1_000u64.saturating_mul(1u64 << rate_limit_retries))
+                        .clamp(10, 15_000);
+                    rate_limit_retries += 1;
+                    let _ = delta_tx.send(StreamDelta::Status(format!(
+                        "Rate limited (HTTP 429); retrying in {delay_ms}ms ({rate_limit_retries}/{MAX_RATE_LIMIT_RETRIES})"
+                    )));
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                    }
+                    continue;
                 }
                 Err(e) => return Err(e),
             }
@@ -1386,6 +1404,64 @@ mod tests {
             .await;
         assert_eq!(kernel.active_model().provider, "local");
         assert_eq!(kernel.telemetry().quota_fallbacks, 1);
+    }
+
+    #[tokio::test]
+    async fn retries_transient_429_rate_limit_and_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = HarnessConfig::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let profiles = ProfilesConfig::load(root.join("examples/profiles.yaml")).unwrap();
+        let router = Arc::new(SubscriptionRouter::new(
+            cfg.clone(),
+            profiles,
+            AuthStore::new(tmp.path().join("auth.json")),
+        ));
+        let route = router
+            .resolve_initial_route(
+                Some("multi"),
+                Some("opencode-go/deepseek-v4.1-flash#high"),
+                false,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+
+        let transient_429 = || ProviderError::RateLimited {
+            status: 429,
+            message: "Rate limit exceeded".into(),
+            retry_after_ms: Some(10),
+        };
+        let ok_turn = mk_turn(vec![ContentBlock::text("RECOVERED_OK")], StopReason::Stop);
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Err(transient_429()),
+            Err(transient_429()),
+            Ok(ok_turn),
+        ]));
+        let sess = SessionTree::create(
+            tmp.path().join("sess.jsonl"),
+            &tmp.path().to_string_lossy(),
+            "opencode-go/deepseek-v4.1-flash",
+        )
+        .unwrap();
+
+        let mut kernel = AgentKernel::with_provider(
+            tmp.path().to_path_buf(),
+            cfg,
+            router,
+            route.clone(),
+            route.active_model,
+            provider,
+            Arc::new(DummyEval),
+            sess,
+        )
+        .unwrap();
+
+        let (dtx, _drx) = mpsc::unbounded_channel();
+        let rep = kernel
+            .run_prompt("hi", dtx, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(rep.final_text, "RECOVERED_OK");
     }
 
     #[test]
