@@ -4,7 +4,7 @@
 
 [한국어 문서 (Korean)](README.ko.md)
 
-**`baekji`** (*baek-ji*, Korean for "blank white sheet") is an ultra-lean, multi-provider coding agent CLI & TUI written in Rust. Built from the empirical lessons of **1,264 controlled cleanroom benchmark trials** ([agent-harness-lab](https://github.com/10o0o/agent-harness-lab)), `baekji` strips away heavy prompt tax and plugin sprawl so your models spend their context and latency on your code.
+**`baekji`** (*baek-ji*, Korean for "blank white sheet") is an ultra-lean, multi-provider coding agent CLI & TUI written in Rust. Designed around a minimal core with zero prompt tax and zero plugin sprawl, `baekji` lets your models spend their context and latency on your code.
 
 ## Philosophy & Core Architecture
 
@@ -107,10 +107,6 @@ Inside `baekji`, run `/connect` (or export standard API keys):
 | `crates/baekji-tools` | `read`, in-process `grep`, stateless `bash`, 4-pass `apply_patch`, secret/destructive guards, output slicer |
 | `crates/baekji-core` | Agent loop, 15s zero-poll async bash, approval gate, turn checkpoints, shell hooks, compaction |
 | `crates/baekji` | CLI entrypoint (`baekji`) and `ratatui` TUI |
-
-## Benchmarks & Research
-
-All 1,264 cleanroom A/B benchmark trials, ablation studies, and harness design reports live in the companion research repository: **[10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)**.
 
 ## Development
 

@@ -4,7 +4,7 @@
 
 [English README](README.md)
 
-**`baekji` (백지)** 는 `1,264`회 클린룸 통제 벤치마크([agent-harness-lab](https://github.com/10o0o/agent-harness-lab))에서 실제로 성능과 비용에 기여한 최소 코어만 남긴 **초경량 멀티-프로바이더 Rust 코딩 에이전트**입니다. 모델(물감)을 방해하지 않는 얇고 깨끗한 백지처럼, 무거운 프롬프트 세금과 플러그인 팽창 없이 코드 작업에 집중할 수 있도록 설계했습니다.
+**`baekji` (백지)** 는 불필요한 프롬프트 세금과 플러그인 팽창을 덜어내고 핵심 코어만 남긴 **초경량 멀티-프로바이더 Rust 코딩 에이전트**입니다. 모델(물감)을 방해하지 않는 얇고 깨끗한 백지처럼, 컨텍스트와 대기 시간을 온전히 코드 작업에만 쓰도록 설계했습니다.
 
 ## 핵심 특징
 
@@ -107,10 +107,6 @@ TUI 안에서 `/connect`를 입력하거나 표준 API 키 환경변수를 설�
 | `crates/baekji-tools` | 4툴(`read`, 인프로세스 `grep`, `bash`, 4-pass `apply_patch`), 시크릿·파괴적 명령 가드, 출력 슬라이서 |
 | `crates/baekji-core` | 에이전트 코어 루프, 15초 무폴링 비동기 bash, 승인 게이트, 턴 체크포인트, 셸 훅, 자동 컴팩션 |
 | `crates/baekji` | CLI 진입점(`baekji`) 및 `ratatui` TUI |
-
-## 벤치마크 및 설계 근거
-
-`1,264`회 클린룸 A/B 실측 원장, 단일 변인 분해(OFAT) 실험 및 설계 의사결정 27편은 연구 저장소 **[10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)** 에서 확인할 수 있습니다.
 
 ## 개발 검증
 

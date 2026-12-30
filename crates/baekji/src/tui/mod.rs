@@ -2177,7 +2177,7 @@ mod tests {
             header_model: "openai-codex/gpt-6.2-sol".into(),
             header_thinking: "thinking: medium".into(),
             header_thinking_supported: true,
-            header_right: "agent-harness-lab (main)".into(),
+            header_right: "baekji (main)".into(),
             status_left: "Ready · ctx 0% · $0.000 · cache: 94.5%".into(),
             status_right: "Shift+Tab thinking · /help".into(),
             status_warn: false,
