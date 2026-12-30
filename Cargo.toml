@@ -52,3 +52,8 @@ baekji-protocol = { path = "crates/baekji-protocol", version = "0.0.1" }
 baekji-providers = { path = "crates/baekji-providers", version = "0.0.1" }
 baekji-tools = { path = "crates/baekji-tools", version = "0.0.1" }
 baekji-core = { path = "crates/baekji-core", version = "0.0.1" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

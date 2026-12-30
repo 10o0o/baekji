@@ -6,10 +6,23 @@
 
 **`baekji`** (*baek-ji*, Korean for "blank white sheet") is an ultra-lean, multi-provider coding agent CLI & TUI written in Rust. Designed around a minimal core with zero prompt tax and zero plugin sprawl, `baekji` lets your models spend their context and latency on your code.
 
+## By the Numbers
+
+Measured locally on Linux `x86_64` with the default release build (`cargo build --release --bin baekji`):
+
+| Metric | `baekji` | Notes |
+| :--- | :--- | :--- |
+| **CLI startup** | **`~4.2 ms`** | 10-run median of `baekji --version` (`3.3–7.4 ms`) |
+| **Peak memory (RSS)** | **`~7.2 MB`** | Measured via `/usr/bin/time -f "%MKB"` |
+| **Binary size** | **`10.9 MB`** | Single stripped Rust binary (`lto = "thin"`, `strip = "symbols"`) |
+| **Built-in tools** | **`4`** | `read`, in-process `grep`, `bash`, `apply_patch` |
+| **System prompt tax** | **`< 1,000` tokens** | Frozen minimal rules + 4 compact tool schemas |
+| **Runtime dependencies** | **`0`** | No Node.js, Python, or external `rg` binary required |
+
 ## Philosophy & Core Architecture
 
 - **Four core tools only:** `read` (dedup guard + symbol outline), in-process `grep` (`ripgrep`), stateless `bash` (0ms `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, Pass-Quiet test output slicing), and 4-pass fuzzy `apply_patch`.
-- **Ultra-low overhead:** `<1k`-token system prompt, `0.11s` cold startup, single static Rust binary, zero external runtime dependencies.
+- **Ultra-low overhead:** `<1k`-token system prompt, single `10.9 MB` stripped Rust binary, `~4.2 ms` startup, zero external runtime dependencies.
 - **Three native wire protocols:**
   - OpenAI Responses API (WebSocket with `previous_response_id` + SSE fallback + Lark Grammar for Codex models)
   - OpenAI Chat Completions (`reasoning_content` preservation for DeepSeek / OpenRouter / OpenCode Go / Local OpenAI-compatible servers)

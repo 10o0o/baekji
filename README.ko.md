@@ -6,10 +6,23 @@
 
 **`baekji` (백지)** 는 불필요한 프롬프트 세금과 플러그인 팽창을 덜어내고 핵심 코어만 남긴 **초경량 멀티-프로바이더 Rust 코딩 에이전트**입니다. 모델(물감)을 방해하지 않는 얇고 깨끗한 백지처럼, 컨텍스트와 대기 시간을 온전히 코드 작업에만 쓰도록 설계했습니다.
 
+## 실측 수치 (By the Numbers)
+
+Linux `x86_64` 기본 릴리즈 빌드(`cargo build --release --bin baekji`) 실측 기준:
+
+| 항목 | `baekji` | 비고 |
+| :--- | :--- | :--- |
+| **CLI 기동 시간** | **약 `4.2 ms`** | `baekji --version` 10회 중앙값 (`3.3–7.4 ms`) |
+| **메모리 사용량 (RSS)** | **약 `7.2 MB`** | `/usr/bin/time -f "%MKB"` 실측 기준 |
+| **바이너리 용량** | **`10.9 MB`** | 단일 Rust 바이너리 (`lto = "thin"`, `strip = "symbols"`) |
+| **내장 도구 수** | **`4`개** | `read`, 인프로세스 `grep`, `bash`, `apply_patch` |
+| **시스템 프롬프트 세금** | **`< 1,000` 토큰** | 고정 초경량 규칙 + 4개 간결 스키마 |
+| **외부 런타임 의존성** | **`0`개** | Node.js, Python, 별도 `rg` 설치 불필요 |
+
 ## 핵심 특징
 
 - **단일 4툴 코어:** `read`(중복 읽기 가드 + 심볼 아웃라인), 인프로세스 `grep`(`ripgrep`), 무상태 `bash`(0ms `stdin` EOF · `&` 데몬 보존 · 15초 무폴링 비동기 분리 · Pass-Quiet 테스트 출력 압축), 4-pass 퍼지 `apply_patch`.
-- **초경량 런타임:** `<1k` 토큰 시스템 프롬프트, `0.11s` 콜드 기동, 단일 정적 Rust 바이너리, 외부 런타임 의존성 0.
+- **초경량 런타임:** `<1k` 토큰 시스템 프롬프트, `10.9 MB` 단일 Rust 바이너리, 약 `4.2 ms` 기동, 외부 런타임 의존성 0.
 - **3대 네이티브 와이어 직결:**
   - OpenAI Responses API (`previous_response_id` WebSocket + SSE 폴백 + Codex용 Lark Grammar)
   - OpenAI Chat Completions (DeepSeek `reasoning_content` 보존 · OpenRouter · OpenCode Go · 로컬 OpenAI 호환 서버)
