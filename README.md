@@ -1,14 +1,29 @@
 # baekji (백지)
 
-> **Start with a blank sheet (`baekji`). Four tools, zero bloat.**
+> **Simple is best.**
+> A blank-sheet coding agent written in Rust — four tools, `< 1k`-token prompt, zero bloat.
 
-[한국어 문서 (Korean)](README.ko.md)
+[한국어 (Korean)](README.ko.md)
 
-**`baekji`** (*baek-ji*, Korean for "blank white sheet") is an ultra-lean, multi-provider coding agent CLI & TUI written in Rust. Designed around a minimal core with zero prompt tax and zero plugin sprawl, `baekji` lets your models spend their context and latency on your code.
+---
+
+## Why `baekji`?
+
+*Baekji* (백지) means a blank sheet of white paper.
+
+Most coding agents keep adding layers — longer system prompts, dozens of overlapping tools, background daemons, and plugin frameworks — until the harness itself starts getting in the way of the model and the developer.
+
+`baekji` bets on the opposite idea: **simple is best.**
+A good harness should feel like clean paper under good ink. It should boot instantly, stay light on context, talk natively to the models you already use, and get out of your way so the model spends its tokens on your codebase instead of its own instructions.
+
+- **Four tools, done right:** `read` (with duplicate-read guard and symbol outline), in-process `grep` (`ripgrep`), stateless `bash` (instant `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, Pass-Quiet test log slicing), and 4-pass fuzzy `apply_patch`.
+- **Direct native wires:** Talks straight to OpenAI Responses (WebSocket + SSE fallback + Codex Lark Grammar), OpenAI Chat Completions (`reasoning_content` preserved), and Anthropic Messages (prompt-cache breakpoints) — no heavy wrapper runtime in between.
+- **Built for real terminal work:** Smooth streaming Markdown with live column-aligned tables, inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), safe-by-default `auto-edit` approvals, `/undo` & `/rewind`, branching `.jsonl` sessions, opt-in zero-token shell hooks, and native terminal drag-to-copy enabled by default.
+- **Deliberately left out:** No sprawling plugin runtime, no 15k-token prompt tax, no Node.js or Python dependency, and no reading tokens from other tools' config directories.
 
 ## By the Numbers
 
-Measured locally on Linux `x86_64` with the default release build (`cargo build --release --bin baekji`):
+Measured on Linux `x86_64` with the default release build (`cargo build --release --bin baekji`):
 
 | Metric | `baekji` | Notes |
 | :--- | :--- | :--- |
@@ -18,23 +33,6 @@ Measured locally on Linux `x86_64` with the default release build (`cargo build 
 | **Built-in tools** | **`4`** | `read`, in-process `grep`, `bash`, `apply_patch` |
 | **System prompt tax** | **`< 1,000` tokens** | Frozen minimal rules + 4 compact tool schemas |
 | **Runtime dependencies** | **`0`** | No Node.js, Python, or external `rg` binary required |
-
-## Philosophy & Core Architecture
-
-- **Four core tools only:** `read` (dedup guard + symbol outline), in-process `grep` (`ripgrep`), stateless `bash` (0ms `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, Pass-Quiet test output slicing), and 4-pass fuzzy `apply_patch`.
-- **Ultra-low overhead:** `<1k`-token system prompt, single `10.9 MB` stripped Rust binary, `~4.2 ms` startup, zero external runtime dependencies.
-- **Three native wire protocols:**
-  - OpenAI Responses API (WebSocket with `previous_response_id` + SSE fallback + Lark Grammar for Codex models)
-  - OpenAI Chat Completions (`reasoning_content` preservation for DeepSeek / OpenRouter / OpenCode Go / Local OpenAI-compatible servers)
-  - Anthropic Messages API (`ephemeral` prompt-cache breakpoints for Anthropic & Vercel AI Gateway)
-- **Modern `ratatui` TUI built for real terminals:**
-  - Streaming Markdown with live column-aligned table preview & responsive wrapping
-  - Provider-agnostic `/connect` and self-updating `/model` + model-aware `Shift+Tab` thinking picker
-  - Inline `[Image #N]` multimodal paste (`Alt+V` / `Ctrl+V` / drag-drop, including WSL2 Windows clipboard)
-  - Safe-by-default `auto-edit` approval gate (read-only & local verify commands auto-allowed; destructive ops & `.env`/auth paths strictly guarded)
-  - Per-turn byte-snapshot `/undo`, unified `/rewind` (or double-`Esc`), branching `.jsonl` sessions (`/fork`, `/tree`, `/resume`, `baekji -c`)
-  - Opt-in zero-token shell hooks (`~/.config/baekji/hooks.yaml` or `<repo>/.baekji/hooks.yaml`)
-  - Native terminal drag-to-copy enabled by default (`/mouse` to toggle wheel capture)
 
 ## Quick Start
 
@@ -46,79 +44,81 @@ cd baekji
 cargo build --release --bin baekji
 ```
 
-Install into your `PATH` (optional short alias `bkj`):
+Link it into your `PATH` (and optionally add the 3-letter shortcut `bkj`):
 
 ```bash
 ln -sfn "$PWD/target/release/baekji" ~/.local/bin/baekji
-ln -sfn "$PWD/target/release/baekji" ~/.local/bin/bkj   # optional 3-letter shortcut
+ln -sfn "$PWD/target/release/baekji" ~/.local/bin/bkj   # optional shortcut
 ```
 
-Or add a shell alias instead:
+Or use a shell alias:
 
 ```bash
 alias bkj='baekji'
 ```
 
-### Run
+### Start coding
+
+No config file is required — just run `baekji` inside any project and type `/connect`:
 
 ```bash
-baekji            # Launch interactive TUI (type /connect to link a provider)
-baekji -c         # Resume the latest session for this repository
-baekji -p "..."   # Headless single-shot mode (--mode json supported)
-baekji doctor     # Check config, provider connection status, and local tools
+baekji            # Launch interactive TUI
+baekji -c         # Continue the latest session for this repository
+baekji -p "..."   # Headless single-shot run (--mode json supported)
+baekji doctor     # Check config, connected providers, and local tools
 ```
 
 ## Connecting Providers
 
-Inside `baekji`, run `/connect` (or export standard API keys):
+Run `/connect` inside the TUI, or export standard API key environment variables:
 
 | Provider | Auth Method | Notes |
 | :--- | :--- | :--- |
-| `openai-codex` | Official PKCE OAuth (`baekji login openai [--device-code]`) | ChatGPT Plus/Pro sanctioned PKCE flow; stored `0600` in `~/.config/baekji/auth.json` |
-| `openai` | `OPENAI_API_KEY` | Standard OpenAI Responses API |
-| `anthropic` | `ANTHROPIC_API_KEY` | Native Anthropic Messages API with prompt caching |
-| `openrouter` | `OPENROUTER_API_KEY` | OpenAI-compatible multi-model gateway |
+| `openai-codex` | Official PKCE OAuth (`baekji login openai [--device-code]`) | ChatGPT Plus/Pro sanctioned PKCE flow (`~/.config/baekji/auth.json`, mode `0600`) |
+| `openai` | `OPENAI_API_KEY` | OpenAI Responses API |
+| `anthropic` | `ANTHROPIC_API_KEY` | Anthropic Messages API with prompt caching |
+| `openrouter` | `OPENROUTER_API_KEY` | OpenRouter multi-model gateway |
 | `opencode-go` | `OPENCODE_API_KEY` | OpenAI Chat Completions wire |
-| `vercel` | `AI_GATEWAY_API_KEY` | Anthropic Messages wire with cache breakpoints |
+| `vercel` | `AI_GATEWAY_API_KEY` | Vercel AI Gateway (Anthropic Messages wire with caching) |
 | `local` | `BAEKJI_LOCAL_BASE_URL` (default `http://127.0.0.1:8080/v1`) | Any local OpenAI-compatible server (llama.cpp, vLLM, Ollama) |
 
-> `baekji` never reads or extracts credentials from third-party tools (`~/.codex/`, `~/.claude/`, `~/.pi/`). All auth uses official API keys or sanctioned PKCE OAuth.
+> `baekji` never reads or extracts credentials from third-party tools (`~/.codex/`, `~/.claude/`, `~/.pi/`). Only official API keys and sanctioned PKCE OAuth are used.
 
 ## Everyday Commands & Shortcuts
 
-| Command / Key | Action |
+| Command / Key | What it does |
 | :--- | :--- |
 | `/connect` | Connect providers via API key or official OpenAI PKCE OAuth |
-| `/model` / `/model refresh` | Switch provider & model (auto-refreshes catalog via `models.dev`) |
-| `Shift+Tab` / `/thinking` | Cycle thinking/reasoning effort supported by the active model |
+| `/model` / `/model refresh` | Switch provider and model (catalog auto-refreshes via `models.dev`) |
+| `Shift+Tab` / `/thinking` | Cycle thinking effort supported by the active model |
 | `/mode` | Switch approval mode (`suggest` · `auto-edit` · `full-auto`) |
-| `@path/to/file[:start-end]` | Safely attach workspace file slices to your prompt |
-| `Alt+V` / `Ctrl+V` / `/paste-image` | Paste clipboard image as an inline `[Image #N]` pill |
-| `/undo` / `/rewind` / `Esc Esc` | Revert last file edit or rewind both conversation & files |
+| `@path/to/file[:start-end]` | Attach a workspace file or line range safely |
+| `Alt+V` / `Ctrl+V` / `/paste-image` | Paste a clipboard image as an inline `[Image #N]` pill |
+| `/undo` / `/rewind` / `Esc Esc` | Undo the last edit, or rewind both conversation and files |
 | `/fork` / `/tree` / `/resume` | Branch or resume `.jsonl` conversation trees |
-| `/review [--claude]` | Read-only diff review via active model (or isolated `claude -p`) |
-| `/hooks` | Inspect active `pre_tool` / `post_edit` shell hooks |
-| `/theme dark\|light\|ansi` | Switch TUI color theme at runtime |
-| `Ctrl+O` | Toggle tool output collapse/expand |
+| `/review [--claude]` | Read-only diff review with the active model (or isolated `claude -p`) |
+| `/hooks` | Show active `pre_tool` and `post_edit` shell hooks |
+| `/theme dark\|light\|ansi` | Switch TUI color theme on the fly |
+| `Ctrl+O` | Collapse or expand tool outputs |
 | `/mouse` | Toggle wheel scroll capture vs native terminal text selection |
 | `!<command>` | Run a local shell command inline |
 
 ## Optional Configuration
 
-`baekji` boots with zero config files required. To customize defaults, copy templates from [`examples/`](examples/) to `~/.config/baekji/`:
+`baekji` works out of the box with zero configuration. When you want custom routing, timeouts, or hooks, copy any template from [`examples/`](examples/) into `~/.config/baekji/`:
 
-- [`examples/harness.yaml`](examples/harness.yaml) — timeouts, async bash floor, output slicer, thinking overrides, sandbox flags
-- [`examples/profiles.yaml`](examples/profiles.yaml) — multi-provider profiles, fallback chains, optional peak-window routing
-- [`examples/hooks.yaml`](examples/hooks.yaml) — opt-in zero-token `pre_tool` and `post_edit` shell hooks
+- [`examples/harness.yaml`](examples/harness.yaml) — timeouts, async bash threshold, output slicer, thinking overrides, sandbox options
+- [`examples/profiles.yaml`](examples/profiles.yaml) — multi-provider profiles, 429 quota fallback chains, optional peak-window routing
+- [`examples/hooks.yaml`](examples/hooks.yaml) — zero-token `pre_tool` / `post_edit` shell hooks (also supported per-repo at `.baekji/hooks.yaml`)
 
-## Workspace Crates
+## Workspace Structure
 
-| Crate | Responsibility |
+| Crate | Role |
 | :--- | :--- |
-| `crates/baekji-protocol` | Message types, config schemas, usage/cost ledger, branching JSONL session tree |
-| `crates/baekji-providers` | 3 native wire clients, sanctioned PKCE auth store, multi-provider router & 429 fallback |
-| `crates/baekji-tools` | `read`, in-process `grep`, stateless `bash`, 4-pass `apply_patch`, secret/destructive guards, output slicer |
-| `crates/baekji-core` | Agent loop, 15s zero-poll async bash, approval gate, turn checkpoints, shell hooks, compaction |
+| `crates/baekji-protocol` | Message protocol, config schemas, usage/cost ledger, branching `.jsonl` session tree |
+| `crates/baekji-providers` | Native wire clients, PKCE auth store, multi-provider router, and 429 fallback |
+| `crates/baekji-tools` | `read`, in-process `grep`, `bash`, 4-pass `apply_patch`, safety guards, output slicer |
+| `crates/baekji-core` | Agent loop, 15s zero-poll async bash, approval gate, checkpoints, hooks, compaction |
 | `crates/baekji` | CLI entrypoint (`baekji`) and `ratatui` TUI |
 
 ## Development
