@@ -169,6 +169,23 @@ TUI에서 `/connect`를 실행하거나 표준 API 키 환경변수를 설정하
 
 > `baekji`는 타사 도구(`~/.codex/`, `~/.claude/`, `~/.pi/`)의 인증 파일을 절대 읽거나 추출하지 않습니다. 공식 API 키와 허용된 PKCE OAuth만 사용합니다.
 
+### 커스텀 프로바이더 및 월정액 코딩 플랜
+
+OpenAI 또는 Anthropic 호환 와이어를 제공하는 프로바이더(Z.ai GLM Coding Plan, Kimi For Coding, MiniMax Coding Plan, DeepSeek 직접 API, 사내 게이트웨이 등)는 코드 수정 없이 `~/.config/baekji/harness.yaml`의 `providers:`에 선언해 바로 붙일 수 있습니다.
+
+```yaml
+schema_version: 1
+providers:
+  zai-coding:
+    label: "Z.ai GLM Coding Plan"
+    wire: openai-completions        # openai-completions | openai-responses | anthropic-messages
+    base_url: "https://api.z.ai/api/coding/paas/v4"
+    api_key_env: "ZAI_API_KEY"
+    models_dev_id: "zai"            # 선택: models.dev에서 모델과 컨텍스트 창 자동 동기화
+```
+
+선언 후 TUI에서 `/connect zai-coding`으로 키를 저장하거나 `ZAI_API_KEY`를 export하면 `/model`, 탭 자동완성, `baekji doctor`에 즉시 통합됩니다. YAML에는 비밀 값을 절대 넣지 않도록 `api_key_env` 형식과 `extra_headers` 비밀 헤더 차단을 로드 시점에 검증합니다. 예약된 `openai-codex`를 제외한 빌트인 API 키 프로바이더도 같은 방식으로 URL과 헤더를 오버라이드할 수 있습니다. Z.ai, Kimi, MiniMax, DeepSeek, 사내 프록시 전체 템플릿은 [`examples/harness.yaml`](examples/harness.yaml)을 참고하세요.
+
 ## 자주 쓰는 명령어와 단축키
 
 | 명령어 / 단축키 | 하는 일 |
@@ -207,7 +224,7 @@ TUI에서 `/connect`를 실행하거나 표준 API 키 환경변수를 설정하
 | `crates/baekji-core` | 에이전트 루프, 15초 무폴링 비동기 bash, 승인 게이트, 턴 체크포인트, 셸 훅, 자동 컴팩션 |
 | `crates/baekji` | CLI 진입점(`baekji`)과 `ratatui` TUI |
 
-세부 설계와 크레이트 경계는 [`docs/architecture.md`](docs/architecture.md), 버전별 변경 이력은 [`CHANGELOG.md`](CHANGELOG.md)에서 확인할 수 있습니다.
+세부 설계와 크레이트 경계는 [`docs/architecture.md`](docs/architecture.md), 버전별 변경 이력은 [`CHANGELOG.md`](CHANGELOG.md), 설계·벤치마크·샌드박스·TUI 구현 기록은 [백지 개발기 5부작](https://10o0o.inktrim.com/blog/baekji-intro)에서 확인할 수 있습니다.
 
 ## 개발 검증
 

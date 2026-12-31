@@ -169,6 +169,23 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 
 > `baekji` never reads or extracts credentials from third-party tools (`~/.codex/`, `~/.claude/`, `~/.pi/`). Only official API keys and sanctioned PKCE OAuth are used.
 
+### Custom Providers & Coding Plan Subscriptions
+
+Any OpenAI- or Anthropic-compatible provider — including flat-rate coding plans (Z.ai GLM Coding Plan, Kimi For Coding, MiniMax Coding Plan), DeepSeek direct API, or internal gateways — can be declared under `providers:` in `~/.config/baekji/harness.yaml` without touching code:
+
+```yaml
+schema_version: 1
+providers:
+  zai-coding:
+    label: "Z.ai GLM Coding Plan"
+    wire: openai-completions        # openai-completions | openai-responses | anthropic-messages
+    base_url: "https://api.z.ai/api/coding/paas/v4"
+    api_key_env: "ZAI_API_KEY"
+    models_dev_id: "zai"            # optional: auto-populate models & context windows
+```
+
+Once declared, run `/connect zai-coding` (or export `ZAI_API_KEY`), switch via `/model`, and inspect status with `baekji doctor`. Secrets are never stored in YAML (`api_key_env` and `extra_headers` reject raw keys and secret headers). Built-in API-key providers (everything except reserved `openai-codex`) can also be overridden the same way. See [`examples/harness.yaml`](https://github.com/10o0o/baekji/blob/main/examples/harness.yaml) for Z.ai, Kimi, MiniMax, DeepSeek, and gateway templates.
+
 ## Everyday Commands and Shortcuts
 
 | Command / Key | What it does |
@@ -207,7 +224,7 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 | `crates/baekji-core` | Agent loop, 15s zero-poll async bash, approval gate, checkpoints, hooks, compaction |
 | `crates/baekji` | CLI entrypoint (`baekji`) and `ratatui` TUI |
 
-See [`docs/architecture.md`](https://github.com/10o0o/baekji/blob/main/docs/architecture.md) for the design overview and [`CHANGELOG.md`](https://github.com/10o0o/baekji/blob/main/CHANGELOG.md) for release history.
+See [`docs/architecture.md`](https://github.com/10o0o/baekji/blob/main/docs/architecture.md) for the design overview, [`CHANGELOG.md`](https://github.com/10o0o/baekji/blob/main/CHANGELOG.md) for release history, and the [5-part engineering blog series (Korean)](https://10o0o.inktrim.com/blog/baekji-intro) for build and benchmark deep dives.
 
 ## Development
 
