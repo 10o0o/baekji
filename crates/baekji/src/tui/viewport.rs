@@ -18,6 +18,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use std::io;
+use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Runtime-switchable color palette supporting Dark (default), Light (white terminal),
@@ -197,11 +198,14 @@ pub struct Transcript {
     /// Distance in visual rows above the bottom (`0` = pinned to latest output).
     scroll_from_bottom: usize,
     last_max_scroll: usize,
+    last_total_visual_rows: usize,
     last_transcript_area: Rect,
     last_view_start: usize,
     /// `(plain_text, is_soft_wrap_continuation)` for each wrapped line in the latest render.
     last_wrapped_plain: Vec<(String, bool)>,
     selection: Option<TextSelection>,
+    /// `(timestamp, col, row, click_count 1..=3)` for double-click word & triple-click line select.
+    last_click: Option<(Instant, u16, u16, u8)>,
 }
 
 impl Transcript {
@@ -222,9 +226,11 @@ impl Transcript {
         self.lines.clear();
         self.scroll_from_bottom = 0;
         self.last_max_scroll = 0;
+        self.last_total_visual_rows = 0;
         self.last_view_start = 0;
         self.last_wrapped_plain.clear();
         self.selection = None;
+        self.last_click = None;
     }
 
     pub fn scroll_up(&mut self, rows: usize) {
@@ -276,18 +282,81 @@ impl Transcript {
     pub fn start_selection(&mut self, col: u16, row: u16) -> bool {
         let area = self.last_transcript_area;
         if row < area.top() || row >= area.bottom() || col < area.left() || col >= area.right() {
-            let had = self.selection.take().is_some();
-            return had;
+            self.last_click = None;
+            return self.selection.take().is_some();
         }
-        if let Some(anchor) = self.screen_to_anchor(col, row) {
-            self.selection = Some(TextSelection {
-                anchor,
-                head: anchor,
-                dragging: true,
-            });
-            return true;
+        let Some(anchor) = self.screen_to_anchor(col, row) else {
+            return false;
+        };
+
+        let now = Instant::now();
+        let click_count = match self.last_click {
+            Some((t, pc, pr, count))
+                if pc == col
+                    && pr == row
+                    && now.duration_since(t) <= Duration::from_millis(400) =>
+            {
+                (count % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, col, row, click_count));
+
+        match click_count {
+            2 => {
+                // Double-click: select word around cursor (auto-copied on mouse-up).
+                if let Some((plain, _)) = self.last_wrapped_plain.get(anchor.line_idx)
+                    && let Some((start_col, end_col_inclusive)) =
+                        word_bounds_at_display_col(plain, anchor.col)
+                {
+                    self.selection = Some(TextSelection {
+                        anchor: SelectionAnchor {
+                            line_idx: anchor.line_idx,
+                            col: start_col,
+                        },
+                        head: SelectionAnchor {
+                            line_idx: anchor.line_idx,
+                            col: end_col_inclusive,
+                        },
+                        dragging: true,
+                    });
+                    return true;
+                }
+            }
+            3 => {
+                // Triple-click: select entire logical line (including soft-wrapped continuations).
+                let (mut s_line, mut e_line) = (anchor.line_idx, anchor.line_idx);
+                while s_line > 0 && self.last_wrapped_plain[s_line].1 {
+                    s_line -= 1;
+                }
+                while e_line + 1 < self.last_wrapped_plain.len()
+                    && self.last_wrapped_plain[e_line + 1].1
+                {
+                    e_line += 1;
+                }
+                let end_col = self.last_wrapped_plain[e_line].0.width().saturating_sub(1);
+                self.selection = Some(TextSelection {
+                    anchor: SelectionAnchor {
+                        line_idx: s_line,
+                        col: 0,
+                    },
+                    head: SelectionAnchor {
+                        line_idx: e_line,
+                        col: end_col,
+                    },
+                    dragging: true,
+                });
+                return true;
+            }
+            _ => {}
         }
-        false
+
+        self.selection = Some(TextSelection {
+            anchor,
+            head: anchor,
+            dragging: true,
+        });
+        true
     }
 
     pub fn update_selection(&mut self, col: u16, row: u16) -> bool {
@@ -660,10 +729,13 @@ fn render_transcript(
     }
     if busy {
         for line in live_preview {
-            wrap_styled_line_tracked(line, width, &mut wrapped);
+            let mut indented = line.clone();
+            indented.spans.insert(0, Span::raw("  "));
+            wrap_styled_line_tracked(&indented, width, &mut wrapped);
         }
         if !live_tail.is_empty() {
             let live = Line::from(vec![
+                Span::raw("  "),
                 Span::styled(live_tail.to_string(), Style::default().fg(theme::text())),
                 Span::styled("▍", Style::default().fg(theme::accent())),
             ]);
@@ -672,6 +744,13 @@ fn render_transcript(
     }
 
     let total_visual_rows = wrapped.len();
+    // Scroll-lock: when the user has scrolled up to read history, keep the exact lines on screen
+    // anchored even as new streaming rows append at the bottom.
+    if transcript.scroll_from_bottom > 0 && total_visual_rows > transcript.last_total_visual_rows {
+        let delta = total_visual_rows - transcript.last_total_visual_rows;
+        transcript.scroll_from_bottom = transcript.scroll_from_bottom.saturating_add(delta);
+    }
+    transcript.last_total_visual_rows = total_visual_rows;
     let max_scroll = total_visual_rows.saturating_sub(height);
     transcript.last_max_scroll = max_scroll;
     transcript.scroll_from_bottom = transcript.scroll_from_bottom.min(max_scroll);
@@ -758,6 +837,38 @@ fn wrap_styled_line(line: &Line<'_>, max_width: usize, out: &mut Vec<Line<'stati
     let mut tracked = Vec::new();
     wrap_styled_line_tracked(line, max_width, &mut tracked);
     out.extend(tracked.into_iter().map(|(l, _)| l));
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '@')
+}
+
+/// Finds `(start_display_col, end_display_col_inclusive)` of the word covering `target_col`.
+fn word_bounds_at_display_col(s: &str, target_col: usize) -> Option<(usize, usize)> {
+    let mut cells: Vec<(usize, usize, char)> = Vec::new();
+    let mut col = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(1).max(1);
+        cells.push((col, col + cw - 1, ch));
+        col += cw;
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    let idx = cells
+        .iter()
+        .position(|&(s_c, e_c, _)| target_col >= s_c && target_col <= e_c)
+        .unwrap_or(cells.len() - 1);
+    let target_is_word = is_word_char(cells[idx].2);
+    let mut left = idx;
+    while left > 0 && is_word_char(cells[left - 1].2) == target_is_word {
+        left -= 1;
+    }
+    let mut right = idx;
+    while right + 1 < cells.len() && is_word_char(cells[right + 1].2) == target_is_word {
+        right += 1;
+    }
+    Some((cells[left].0, cells[right].1))
 }
 
 fn slice_by_display_cols(s: &str, col_start: usize, col_end: usize) -> &str {
@@ -1483,5 +1594,77 @@ mod tests {
                 .iter()
                 .any(|s| s.content == "한글" && s.style.bg == Some(theme::accent()))
         );
+    }
+
+    #[test]
+    fn double_click_selects_word_and_triple_click_selects_full_logical_line() {
+        let mut t = Transcript {
+            last_transcript_area: Rect::new(1, 0, 40, 10),
+            last_view_start: 0,
+            last_wrapped_plain: vec![
+                ("run cargo_test 한글테스트".to_string(), false),
+                ("이어지는_소프트랩".to_string(), true),
+                ("next line".to_string(), false),
+            ],
+            ..Default::default()
+        };
+
+        // 1st click + 2nd click (double-click) inside `cargo_test` (display col 7 -> screen col 8)
+        assert!(t.start_selection(8, 0));
+        assert!(t.finish_selection().is_none());
+        assert!(t.start_selection(8, 0));
+        assert_eq!(t.finish_selection().as_deref(), Some("cargo_test"));
+
+        // 3rd click (triple-click) selects the entire logical line including its soft wrap
+        assert!(t.start_selection(8, 0));
+        assert_eq!(
+            t.finish_selection().as_deref(),
+            Some("run cargo_test 한글테스트이어지는_소프트랩")
+        );
+    }
+
+    #[test]
+    fn scroll_lock_preserves_reading_position_while_streaming() {
+        let backend = ratatui::backend::TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut transcript = Transcript::default();
+        for i in 0..20 {
+            transcript.push_line(Line::from(format!("line {i}")));
+        }
+        let input = InputBuffer::default();
+        let mk_screen = |busy: bool, live_tail: &str| ScreenState {
+            header_model: "m".into(),
+            header_thinking: "t".into(),
+            header_thinking_supported: true,
+            header_right: "r".into(),
+            status_left: "s".into(),
+            status_right: String::new(),
+            status_warn: false,
+            busy,
+            queued_count: 0,
+            spinner_tick: 0,
+            live_headline: "Streaming...".into(),
+            live_preview: &[],
+            live_tail: live_tail.into(),
+            input: &input,
+            secret_prompt_provider: None,
+            completion: None,
+            pending_question: None,
+            pending_approval: None,
+            permissions_panel: None,
+        };
+
+        // Initial draw at bottom, then scroll up 5 lines to read earlier output
+        draw_screen(&mut terminal, &mut transcript, &mk_screen(true, "tail")).unwrap();
+        transcript.scroll_up(5);
+        draw_screen(&mut terminal, &mut transcript, &mk_screen(true, "tail")).unwrap();
+        let locked_view_start = transcript.last_view_start;
+
+        // Append 3 new streaming lines -> viewport must stay pinned to the exact same `view_start`
+        for i in 20..23 {
+            transcript.push_line(Line::from(format!("line {i}")));
+        }
+        draw_screen(&mut terminal, &mut transcript, &mk_screen(true, "tail")).unwrap();
+        assert_eq!(transcript.last_view_start, locked_view_start);
     }
 }
