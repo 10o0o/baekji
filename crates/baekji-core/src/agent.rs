@@ -4,6 +4,7 @@ use crate::checkpoint::CheckpointStack;
 use crate::compaction::{compact_history, estimate_messages_tokens};
 use crate::hooks::HookRunner;
 use crate::prompt::build_system_prompt;
+use crate::question::{UserQuestionRequest, ask_user_tool_definition};
 use crate::shadow_verify::ShadowVerifier;
 use crate::skills::SkillIndex;
 use anyhow::{Context, Result};
@@ -90,6 +91,7 @@ pub struct AgentKernel {
     pub(crate) async_bash: AsyncBashManager,
     pub(crate) shadow_verifier: ShadowVerifier,
     pub(crate) approval_gate: ApprovalGate,
+    pub(crate) question_tx: Option<mpsc::UnboundedSender<UserQuestionRequest>>,
     pub(crate) checkpoints: CheckpointStack,
     pub(crate) hook_runner: HookRunner,
     skills: SkillIndex,
@@ -233,6 +235,7 @@ impl AgentKernel {
             async_bash,
             shadow_verifier,
             approval_gate,
+            question_tx: None,
             checkpoints: CheckpointStack::default(),
             hook_runner,
             skills,
@@ -324,8 +327,45 @@ impl AgentKernel {
         self.approval_gate.set_sender(tx);
     }
 
+    /// Enables the interactive `ask_user` tool for TUI sessions only.
+    /// Headless `-p` / benchmark runs never call this, preserving the pure 4-tool `<1k` contract.
+    pub fn enable_interactive_ask_user(&mut self, tx: mpsc::UnboundedSender<UserQuestionRequest>) {
+        self.question_tx = Some(tx);
+        if !self.tools.iter().any(|t| t.name == "ask_user") {
+            self.tools.push(ask_user_tool_definition());
+            self.system_prompt.push_str(
+                "\n- Call `ask_user` ONLY when genuine requirement ambiguity or a design decision needs user choice (put the recommended option first; never call it for routine updates or facts you can inspect in the repo).",
+            );
+        }
+    }
+
+    pub fn set_question_sender(&mut self, tx: Option<mpsc::UnboundedSender<UserQuestionRequest>>) {
+        self.question_tx = tx;
+    }
+
     pub fn permission_rules(&self) -> &PermissionRules {
         self.approval_gate.rules()
+    }
+
+    pub fn add_permission_rule(
+        &mut self,
+        kind: &str,
+        pattern: &str,
+        local: bool,
+    ) -> Result<(bool, PathBuf)> {
+        self.approval_gate.add_rule(&self.cwd, kind, pattern, local)
+    }
+
+    pub fn remove_permission_rule(
+        &mut self,
+        pattern: &str,
+        local: bool,
+    ) -> Result<(bool, PathBuf)> {
+        self.approval_gate.remove_rule(&self.cwd, pattern, local)
+    }
+
+    pub fn reset_permission_rules(&mut self, local: bool) -> Result<PathBuf> {
+        self.approval_gate.reset_rules(&self.cwd, local)
     }
 
     pub fn checkpoint_count(&self) -> usize {
@@ -1544,5 +1584,57 @@ mod tests {
         assert_eq!(effective_compaction_threshold(500_000, 24_576), 450_000);
         // 1M DeepSeek window: 90% = 900,000
         assert_eq!(effective_compaction_threshold(1_000_000, 24_576), 900_000);
+    }
+
+    #[test]
+    fn ask_user_tool_is_strictly_tui_only_and_excluded_in_headless() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = HarnessConfig::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let profiles = ProfilesConfig::load(root.join("examples/profiles.yaml")).unwrap();
+        let router = Arc::new(SubscriptionRouter::new(
+            cfg.clone(),
+            profiles,
+            AuthStore::new(tmp.path().join("auth.json")),
+        ));
+        let route = router
+            .resolve_initial_route(
+                Some("multi"),
+                Some("openai-codex/gpt-6.2-sol#medium"),
+                false,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let sess = SessionTree::create(
+            tmp.path().join("sess.jsonl"),
+            &tmp.path().to_string_lossy(),
+            "openai-codex/gpt-6.2-sol",
+        )
+        .unwrap();
+        let mut kernel = AgentKernel::with_provider(
+            tmp.path().to_path_buf(),
+            cfg,
+            router,
+            route.clone(),
+            route.active_model,
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(DummyEval),
+            sess,
+        )
+        .unwrap();
+
+        // Headless `-p` / benchmark invariant: strictly 4 core tools, zero `ask_user`.
+        assert_eq!(kernel.tools.len(), 4);
+        assert!(!kernel.tools.iter().any(|t| t.name == "ask_user"));
+
+        // Enabling interactive TUI mode appends `ask_user` cleanly (idempotently).
+        let (tx, _rx) = mpsc::unbounded_channel();
+        kernel.enable_interactive_ask_user(tx.clone());
+        kernel.enable_interactive_ask_user(tx);
+        assert_eq!(kernel.tools.len(), 5);
+        assert_eq!(
+            kernel.tools.iter().filter(|t| t.name == "ask_user").count(),
+            1
+        );
     }
 }

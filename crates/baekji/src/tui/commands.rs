@@ -2,15 +2,14 @@ use crate::tui::catalog::{ModelCatalog, connectable_providers};
 use crate::tui::input::InputBuffer;
 use crate::tui::render::format_git_diff_lines;
 use crate::tui::sessions::{discover_recent_sessions, render_restored_messages, sessions_root_dir};
-use crate::tui::viewport::{ScreenState, Transcript, draw_screen, theme};
+use crate::tui::viewport::{InlineTerminal, ScreenState, Transcript, theme};
 use anyhow::Result;
 use baekji_core::AgentKernel;
 use baekji_protocol::{ApprovalMode, EvalStreamEvent, ThinkingLevel, UserPreferences};
 use baekji_providers::AuthStore;
 use base64::Engine as _;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
-use ratatui::Terminal;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::io::{self, Write};
@@ -22,7 +21,6 @@ use tokio_util::sync::CancellationToken;
 pub enum SlashOutcome {
     Note(String),
     ToggleTrace,
-    ToggleMouse,
     SetTheme(theme::ThemeMode),
     RewindLastTurn,
     PasteClipboardImage,
@@ -33,9 +31,81 @@ pub enum SlashOutcome {
     Quit,
 }
 
+/// Handles UI-only slash commands immediately even while the agent is streaming a response
+/// (returns `None` for kernel-mutating commands like `/model`, `/mode`, `/permissions` so they
+/// queue cleanly and run right after the active turn finishes).
+pub fn try_handle_busy_slash_command(
+    transcript: &mut Transcript,
+    last_assistant_text: &str,
+    cmd: &str,
+) -> Option<SlashOutcome> {
+    let mut parts = cmd.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("").trim();
+    match head {
+        "/quit" | "/exit" => Some(SlashOutcome::Quit),
+        "/clear" => Some(SlashOutcome::ClearScreen),
+        "/trace" => Some(SlashOutcome::ToggleTrace),
+        "/mouse" => {
+            let msg = "Native terminal wheel scroll & drag-to-copy are always enabled.";
+            transcript.push_line(Line::from(Span::styled(
+                format!("  ℹ {msg}"),
+                Style::default().fg(Color::DarkGray),
+            )));
+            Some(SlashOutcome::Note(msg.into()))
+        }
+        "/theme" => {
+            if arg.is_empty() {
+                let msg = format!(
+                    "Active theme: {} (use `/theme dark|light|ansi`)",
+                    theme::mode().as_str()
+                );
+                transcript.push_line(Line::from(Span::styled(
+                    format!("  ℹ {msg}"),
+                    Style::default().fg(Color::Cyan),
+                )));
+                Some(SlashOutcome::Note(msg))
+            } else {
+                match theme::ThemeMode::parse(arg) {
+                    Ok(m) => Some(SlashOutcome::SetTheme(m)),
+                    Err(msg) => {
+                        transcript.push_line(Line::from(Span::styled(
+                            format!("  ✗ {msg}"),
+                            Style::default().fg(Color::Red),
+                        )));
+                        Some(SlashOutcome::Note(msg))
+                    }
+                }
+            }
+        }
+        "/copy" => {
+            if last_assistant_text.trim().is_empty() {
+                Some(SlashOutcome::Note("Nothing to copy yet".into()))
+            } else {
+                copy_via_osc52(last_assistant_text);
+                transcript.push_line(Line::from(Span::styled(
+                    format!(
+                        "  ✓ copied last response ({} chars) to clipboard (OSC 52)",
+                        last_assistant_text.chars().count()
+                    ),
+                    Style::default().fg(Color::Green),
+                )));
+                Some(SlashOutcome::Note(
+                    "Copied last response to clipboard".into(),
+                ))
+            }
+        }
+        "/help" => {
+            push_help_lines(transcript);
+            Some(SlashOutcome::Note("Displayed help".into()))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_slash_command<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+pub async fn handle_slash_command(
+    terminal: &mut InlineTerminal,
     transcript: &mut Transcript,
     kernel: &mut AgentKernel,
     auth_store: &AuthStore,
@@ -49,15 +119,15 @@ pub async fn handle_slash_command<B: ratatui::backend::Backend>(
     last_assistant_text: &str,
     cmd: &str,
 ) -> Result<SlashOutcome> {
+    if let Some(instant) = try_handle_busy_slash_command(transcript, last_assistant_text, cmd) {
+        return Ok(instant);
+    }
+
     let mut parts = cmd.splitn(2, char::is_whitespace);
     let head = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
 
     match head {
-        "/quit" | "/exit" => Ok(SlashOutcome::Quit),
-        "/clear" => Ok(SlashOutcome::ClearScreen),
-        "/trace" => Ok(SlashOutcome::ToggleTrace),
-        "/mouse" => Ok(SlashOutcome::ToggleMouse),
         "/connect" => {
             if arg.is_empty() {
                 let mut lines = vec![
@@ -151,73 +221,6 @@ pub async fn handle_slash_command<B: ratatui::backend::Backend>(
                     }
                 }
             }
-        }
-        "/copy" => {
-            if last_assistant_text.trim().is_empty() {
-                Ok(SlashOutcome::Note("Nothing to copy yet".into()))
-            } else {
-                copy_via_osc52(last_assistant_text);
-                transcript.push_line(Line::from(Span::styled(
-                    format!(
-                        "  ✓ copied last response ({} chars) to clipboard (OSC 52)",
-                        last_assistant_text.chars().count()
-                    ),
-                    Style::default().fg(Color::Green),
-                )));
-                transcript.scroll_to_bottom();
-                Ok(SlashOutcome::Note(
-                    "Copied last response to clipboard".into(),
-                ))
-            }
-        }
-        "/help" => {
-            transcript.push_lines(vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Slash Commands",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from("  /connect [provider] Connect OAuth or API key (masked, 0600)"),
-                Line::from("  /disconnect <prov>  Remove saved provider credentials"),
-                Line::from("  /model [spec|ref]   Switch provider/model or `/model refresh`"),
-                Line::from("  /thinking [level]   Set thinking level supported by active model"),
-                Line::from(
-                    "  /mode [level]       Set approval mode (full-auto / auto-edit / suggest)",
-                ),
-                Line::from("  /undo               Revert workspace files changed in the last turn"),
-                Line::from("  /rewind             Rewind last turn (conversation + files; or Esc×2)"),
-                Line::from("  /theme [name]       Switch color theme (dark / light / ansi)"),
-                Line::from("  /trace              Toggle thinking trace display (Ctrl+T)"),
-                Line::from("                      Toggle expanded tool outputs (Ctrl+O)"),
-                Line::from("  /resume [id|idx]    List or resume a recent workspace session"),
-                Line::from("  /diff [git-args]    Show colored git diff for current workspace"),
-                Line::from("  /tree               Show append-only session branch tree"),
-                Line::from("  /fork <id-prefix>   Fork active branch from a prior message"),
-                Line::from("  /compact            Compact earlier messages to free context"),
-                Line::from(
-                    "  /review [--claude]  Read-only diff review (active model or claude CLI)",
-                ),
-                Line::from("  /hooks              Show active pre_tool & post_edit shell hooks"),
-                Line::from(
-                    "  /permissions        Show OS sandbox backend and learned permission rules",
-                ),
-                Line::from("  /skills             List discovered ~/.agents/skills/*/SKILL.md"),
-                Line::from("  /skill:<name> ...   Inject a skill body on demand"),
-                Line::from("  /copy               Copy last assistant response to clipboard"),
-                Line::from(
-                    "  /paste-image        Attach clipboard image (Alt+V / Ctrl+V / drag-drop)",
-                ),
-                Line::from(
-                    "  /mouse              Toggle wheel scroll vs drag select (Shift+drag works anytime)",
-                ),
-                Line::from("  /clear              Clear conversation viewport (Ctrl+L)"),
-                Line::from("  !<shell command>    Run a local shell command inline"),
-                Line::from("  /quit               Exit baekji cleanly"),
-            ]);
-            transcript.scroll_to_bottom();
-            Ok(SlashOutcome::Note("Displayed help".into()))
         }
         "/model" => {
             if arg.eq_ignore_ascii_case("refresh") {
@@ -792,55 +795,7 @@ pub async fn handle_slash_command<B: ratatui::backend::Backend>(
                 hooks.total_rules()
             )))
         }
-        "/permissions" => {
-            let backend = baekji_tools::detect_sandbox_backend();
-            let rules = kernel.permission_rules();
-            let mut lines = vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    format!(
-                        "Sandbox & Permissions (mode: {} · sandbox: {})",
-                        kernel.approval_mode().as_str(),
-                        backend.as_str()
-                    ),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        "  rules file: {}",
-                        baekji_core::PermissionRules::default_user_path().display()
-                    ),
-                    Style::default().fg(Color::DarkGray),
-                )),
-            ];
-            if rules.allow.is_empty() && rules.ask.is_empty() && rules.deny.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  (no custom rules — press [a] on any approval card to learn a command prefix)",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            } else {
-                for p in &rules.allow {
-                    lines.push(Line::from(format!("  [allow] {p}")));
-                }
-                for p in &rules.ask {
-                    lines.push(Line::from(format!("  [ask]   {p}")));
-                }
-                for p in &rules.deny {
-                    lines.push(Line::from(format!("  [deny]  {p}")));
-                }
-            }
-            transcript.push_lines(lines);
-            transcript.scroll_to_bottom();
-            Ok(SlashOutcome::Note(format!(
-                "Sandbox: {} · {} allow / {} ask / {} deny",
-                backend.as_str(),
-                rules.allow.len(),
-                rules.ask.len(),
-                rules.deny.len()
-            )))
-        }
+        "/permissions" => handle_permissions_command(transcript, kernel, arg),
         "/skills" => {
             let list: Vec<Line<'static>> = kernel
                 .skills()
@@ -911,8 +866,8 @@ pub fn save_kernel_preferences(kernel: &AgentKernel) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_streaming_diff_review<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+async fn run_streaming_diff_review(
+    terminal: &mut InlineTerminal,
     transcript: &mut Transcript,
     kernel: &AgentKernel,
     events: &mut EventStream,
@@ -963,7 +918,7 @@ async fn run_streaming_diff_review<B: ratatui::backend::Backend>(
             header_thinking_supported,
             header_right: header_right.to_string(),
             status_left: format!("/review ({reviewer_label}) · {elapsed:.1}s"),
-            status_right: format!("Esc cancel · scroll: {}", transcript.scroll_badge()),
+            status_right: "Esc cancel".to_string(),
             status_warn: false,
             busy: true,
             queued_count: 0,
@@ -974,10 +929,10 @@ async fn run_streaming_diff_review<B: ratatui::backend::Backend>(
             input: &empty_input,
             secret_prompt_provider: None,
             completion: None,
-            suggestions: None,
+            pending_question: None,
             pending_approval: None,
         };
-        draw_screen(terminal, transcript, &screen)?;
+        terminal.draw(transcript, &screen)?;
 
         tokio::select! {
             out = &mut eval_fut => break out,
@@ -1021,28 +976,17 @@ async fn run_streaming_diff_review<B: ratatui::backend::Backend>(
                 }
             }
             Some(Ok(ev)) = events.next() => {
-                match ev {
-                    Event::Key(k) => {
-                        if k.kind == KeyEventKind::Release {
-                            continue;
-                        }
-                        let is_cancel = k.code == KeyCode::Esc
-                            || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL));
-                        if is_cancel {
-                            cancel.cancel();
-                            live_headline = "Cancelling claude eval...".into();
-                        } else if k.code == KeyCode::PageUp {
-                            transcript.scroll_up(10);
-                        } else if k.code == KeyCode::PageDown {
-                            transcript.scroll_down(10);
-                        }
+                if let Event::Key(k) = ev {
+                    if k.kind == KeyEventKind::Release {
+                        continue;
                     }
-                    Event::Mouse(m) => match m.kind {
-                        MouseEventKind::ScrollUp => transcript.scroll_up(3),
-                        MouseEventKind::ScrollDown => transcript.scroll_down(3),
-                        _ => {}
-                    },
-                    _ => {}
+                    let is_cancel = k.code == KeyCode::Esc
+                        || (k.code == KeyCode::Char('c')
+                            && k.modifiers.contains(KeyModifiers::CONTROL));
+                    if is_cancel {
+                        cancel.cancel();
+                        live_headline = "Cancelling claude eval...".into();
+                    }
                 }
             }
         }
@@ -1103,6 +1047,220 @@ pub fn run_user_shell_escape(
     transcript.push_lines(lines);
     transcript.scroll_to_bottom();
     Ok(())
+}
+
+fn push_help_lines(transcript: &mut Transcript) {
+    transcript.push_lines(vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "Slash Commands",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  /connect [provider] Connect OAuth or API key (masked, 0600)"),
+        Line::from("  /disconnect <prov>  Remove saved provider credentials"),
+        Line::from("  /model [spec|ref]   Switch provider/model or `/model refresh`"),
+        Line::from("  /thinking [level]   Set thinking level supported by active model"),
+        Line::from("  /mode [level]       Set approval mode (full-auto / auto-edit / suggest)"),
+        Line::from(
+            "  /permissions [...]  Inspect or edit allow/ask/deny rules (--local supported)",
+        ),
+        Line::from("  /undo               Revert workspace files changed in the last turn"),
+        Line::from("  /rewind             Rewind last turn (conversation + files; or Esc×2)"),
+        Line::from("  /theme [name]       Switch color theme (dark / light / ansi)"),
+        Line::from("  /trace              Toggle thinking trace display (Ctrl+T)"),
+        Line::from("                      Toggle expanded tool outputs (Ctrl+O)"),
+        Line::from("  /resume [id|idx]    List or resume a recent workspace session"),
+        Line::from("  /diff [git-args]    Show colored git diff for current workspace"),
+        Line::from("  /tree               Show append-only session branch tree"),
+        Line::from("  /fork <id-prefix>   Fork active branch from a prior message"),
+        Line::from("  /compact            Compact earlier messages to free context"),
+        Line::from("  /review [--claude]  Read-only diff review (active model or claude CLI)"),
+        Line::from("  /hooks              Show active pre_tool & post_edit shell hooks"),
+        Line::from("  /skills             List discovered ~/.agents/skills/*/SKILL.md"),
+        Line::from("  /skill:<name> ...   Inject a skill body on demand"),
+        Line::from("  /copy               Copy last assistant response to clipboard"),
+        Line::from("  /paste-image        Attach clipboard image (Alt+V / Ctrl+V / drag-drop)"),
+        Line::from("  /clear              Clear terminal screen (Ctrl+L)"),
+        Line::from("  !<shell command>    Run a local shell command inline"),
+        Line::from("  /quit               Exit baekji cleanly"),
+    ]);
+    transcript.scroll_to_bottom();
+}
+
+fn handle_permissions_command(
+    transcript: &mut Transcript,
+    kernel: &mut AgentKernel,
+    arg: &str,
+) -> Result<SlashOutcome> {
+    let mut rest = arg.trim();
+    let mut local = false;
+    if let Some(after) = rest.strip_prefix("--local") {
+        local = true;
+        rest = after.trim();
+    }
+
+    if rest.is_empty() {
+        let backend = baekji_tools::detect_sandbox_backend();
+        let rules = kernel.permission_rules();
+        let mut lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                format!(
+                    "Sandbox & Permissions (mode: {} · sandbox: {})",
+                    kernel.approval_mode().as_str(),
+                    backend.as_str()
+                ),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "  global: {}  |  local: {}",
+                    baekji_core::PermissionRules::default_user_path().display(),
+                    baekji_core::PermissionRules::repo_path(kernel.cwd()).display()
+                ),
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                "  usage: /permissions [--local] <allow|ask|deny|remove> <pattern>  |  /permissions [--local] reset",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        if rules.allow.is_empty() && rules.ask.is_empty() && rules.deny.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (no custom rules — press [a] on an approval card or run `/permissions allow git *`)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            for p in &rules.allow {
+                lines.push(Line::from(format!("  [allow] {p}")));
+            }
+            for p in &rules.ask {
+                lines.push(Line::from(format!("  [ask]   {p}")));
+            }
+            for p in &rules.deny {
+                lines.push(Line::from(format!("  [deny]  {p}")));
+            }
+        }
+        transcript.push_lines(lines);
+        transcript.scroll_to_bottom();
+        return Ok(SlashOutcome::Note(format!(
+            "Sandbox: {} · {} allow / {} ask / {} deny",
+            backend.as_str(),
+            rules.allow.len(),
+            rules.ask.len(),
+            rules.deny.len()
+        )));
+    }
+
+    let mut split = rest.splitn(2, char::is_whitespace);
+    let sub = split.next().unwrap_or("").to_ascii_lowercase();
+    let mut pat = split.next().unwrap_or("").trim();
+    if let Some(after) = pat.strip_prefix("--local") {
+        local = true;
+        pat = after.trim();
+    }
+    let pat = pat.trim_matches(['"', '\'']).trim();
+
+    match sub.as_str() {
+        "allow" | "ask" | "deny" => {
+            if pat.is_empty() {
+                let msg =
+                    format!("Usage: /permissions [--local] {sub} <pattern> (e.g. `git commit *`)");
+                transcript.push_line(Line::from(Span::styled(
+                    format!("  ℹ {msg}"),
+                    Style::default().fg(Color::Yellow),
+                )));
+                return Ok(SlashOutcome::Note(msg));
+            }
+            match kernel.add_permission_rule(&sub, pat, local) {
+                Ok((added, path)) => {
+                    let verb = if added { "Added" } else { "Already present" };
+                    let msg = format!("{verb} [{sub}] `{pat}` ({})", path.display());
+                    transcript.push_line(Line::from(Span::styled(
+                        format!("  ✓ {msg}"),
+                        Style::default().fg(Color::Green),
+                    )));
+                    Ok(SlashOutcome::Note(msg))
+                }
+                Err(e) => {
+                    let msg = format!("Failed to save rule: {e}");
+                    transcript.push_line(Line::from(Span::styled(
+                        format!("  ✗ {msg}"),
+                        Style::default().fg(Color::Red),
+                    )));
+                    Ok(SlashOutcome::Note(msg))
+                }
+            }
+        }
+        "remove" | "rm" | "del" => {
+            if pat.is_empty() {
+                let msg = "Usage: /permissions [--local] remove <pattern>";
+                transcript.push_line(Line::from(Span::styled(
+                    format!("  ℹ {msg}"),
+                    Style::default().fg(Color::Yellow),
+                )));
+                return Ok(SlashOutcome::Note(msg.into()));
+            }
+            match kernel.remove_permission_rule(pat, local) {
+                Ok((removed, path)) => {
+                    let msg = if removed {
+                        format!("Removed rule `{pat}` from {}", path.display())
+                    } else {
+                        format!("Rule `{pat}` not found in {}", path.display())
+                    };
+                    transcript.push_line(Line::from(Span::styled(
+                        format!("  {} {msg}", if removed { "✓" } else { "ℹ" }),
+                        Style::default().fg(if removed {
+                            Color::Green
+                        } else {
+                            Color::DarkGray
+                        }),
+                    )));
+                    Ok(SlashOutcome::Note(msg))
+                }
+                Err(e) => {
+                    let msg = format!("Failed to remove rule: {e}");
+                    transcript.push_line(Line::from(Span::styled(
+                        format!("  ✗ {msg}"),
+                        Style::default().fg(Color::Red),
+                    )));
+                    Ok(SlashOutcome::Note(msg))
+                }
+            }
+        }
+        "reset" => match kernel.reset_permission_rules(local) {
+            Ok(path) => {
+                let msg = format!("Reset custom rules in {}", path.display());
+                transcript.push_line(Line::from(Span::styled(
+                    format!("  ✓ {msg}"),
+                    Style::default().fg(Color::Green),
+                )));
+                Ok(SlashOutcome::Note(msg))
+            }
+            Err(e) => {
+                let msg = format!("Failed to reset rules: {e}");
+                transcript.push_line(Line::from(Span::styled(
+                    format!("  ✗ {msg}"),
+                    Style::default().fg(Color::Red),
+                )));
+                Ok(SlashOutcome::Note(msg))
+            }
+        },
+        _ => {
+            let msg = format!(
+                "Unknown /permissions action '{sub}' (use allow | ask | deny | remove | reset)"
+            );
+            transcript.push_line(Line::from(Span::styled(
+                format!("  ✗ {msg}"),
+                Style::default().fg(Color::Red),
+            )));
+            Ok(SlashOutcome::Note(msg))
+        }
+    }
 }
 
 fn copy_via_osc52(text: &str) {

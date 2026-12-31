@@ -73,17 +73,14 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "Read-only diff review (active model or `--claude`)",
     ),
     ("/hooks", "Show active pre_tool & post_edit shell hooks"),
-    (
-        "/permissions",
-        "Show OS sandbox backend & learned prefix rules",
-    ),
+    ("/permissions", "Inspect or edit allow/ask/deny shell rules"),
     ("/skills", "List discovered SKILL.md entries"),
     ("/copy", "Copy last response to clipboard"),
     (
         "/paste-image",
         "Attach screenshot from clipboard (Alt+V / Ctrl+V)",
     ),
-    ("/mouse", "Toggle wheel scroll vs native drag select"),
+    ("/mouse", "Native terminal scroll & drag-copy info"),
     ("/clear", "Clear conversation viewport (Ctrl+L)"),
     ("/help", "Show all commands and shortcuts"),
     ("/quit", "Exit baekji cleanly"),
@@ -161,6 +158,9 @@ pub fn compute_completion(
     if before.starts_with("/fork ") {
         return compute_fork_completion(&before, input.cursor(), kernel);
     }
+    if before.starts_with("/permissions ") {
+        return compute_permissions_completion(&before, input.cursor());
+    }
     let active = kernel.active_model();
     let supported_levels = catalog.supported_thinking_levels(&active.provider, &active.model_id);
     let skills: Vec<(String, String)> = kernel
@@ -181,6 +181,59 @@ pub fn compute_completion(
         &skills,
         file_index,
     )
+}
+
+fn compute_permissions_completion(before_cursor: &str, cursor: usize) -> Option<CompletionPopup> {
+    let query = before_cursor
+        .strip_prefix("/permissions ")
+        .unwrap_or("")
+        .trim_start()
+        .to_ascii_lowercase();
+    if query.contains(' ') {
+        return None;
+    }
+    let replace_start = "/permissions ".chars().count();
+    let subcmds = [
+        (
+            "allow ",
+            "Always allow matching command prefix (e.g. `git commit *`)",
+            false,
+        ),
+        (
+            "ask ",
+            "Always prompt before matching command prefix",
+            false,
+        ),
+        ("deny ", "Block matching command prefix completely", false),
+        ("remove ", "Remove a saved rule pattern", false),
+        ("reset", "Clear all custom rules in permissions.yaml", true),
+        (
+            "--local ",
+            "Apply allow/ask/deny/remove/reset to repo `.baekji/permissions.yaml`",
+            false,
+        ),
+    ];
+    let items: Vec<CompletionItem> = subcmds
+        .into_iter()
+        .filter(|(cmd, _, _)| query.is_empty() || cmd.starts_with(&query))
+        .map(|(cmd, desc, auto_submit)| CompletionItem {
+            label: cmd.trim().to_string(),
+            description: desc.to_string(),
+            replacement: cmd.to_string(),
+            auto_submit_on_enter: auto_submit,
+            is_active: false,
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(CompletionPopup {
+        title: "Permission Rules".into(),
+        items,
+        selected: 0,
+        replace_start,
+        replace_end: cursor,
+    })
 }
 
 fn compute_resume_completion(

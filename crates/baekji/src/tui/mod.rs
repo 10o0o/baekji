@@ -2,34 +2,32 @@ mod catalog;
 mod commands;
 mod completion;
 mod input;
+mod question_ui;
 mod render;
 mod sessions;
-mod suggestions;
 mod viewport;
 
+pub use catalog::ModelCatalog;
 pub use sessions::{find_latest_session_for_cwd, sessions_root_dir};
 
 use anyhow::Result;
-use baekji_core::{AgentKernel, ApprovalDecision, ApprovalRequest};
+use baekji_core::{AgentKernel, ApprovalDecision, ApprovalRequest, UserQuestionRequest};
 use baekji_protocol::{ApprovalMode, StreamDelta, UserPreferences};
 use baekji_providers::{AuthStore, OpenAiPkceClient};
 use base64::Engine as _;
-use catalog::ModelCatalog;
 use commands::{
     SlashOutcome, handle_slash_command, run_user_shell_escape, save_kernel_preferences,
+    try_handle_busy_slash_command,
 };
 use completion::{CompletionPopup, FileIndex, compute_completion};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers,
 };
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use futures::StreamExt;
 use input::{InputBuffer, PromptHistory};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use question_ui::{ActiveQuestionPrompt, QuestionAction};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use render::{
@@ -41,28 +39,20 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use suggestions::{SuggestionPicker, extract_suggestions};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use viewport::{ApprovalView, ScreenState, Transcript, draw_screen, theme, truncate_to_width};
+use viewport::{ApprovalView, InlineTerminal, ScreenState, Transcript, theme, truncate_to_width};
 
 struct TerminalGuard {
-    mouse_enabled: bool,
     suspended: bool,
 }
 
 impl TerminalGuard {
-    fn enter(mouse_enabled: bool) -> Result<Self> {
+    fn enter() -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        crossterm::execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
-        if mouse_enabled {
-            crossterm::execute!(stdout, EnableMouseCapture)?;
-        }
-        Ok(Self {
-            mouse_enabled,
-            suspended: false,
-        })
+        crossterm::execute!(stdout, EnableBracketedPaste)?;
+        Ok(Self { suspended: false })
     }
 
     fn suspend(&mut self) {
@@ -70,10 +60,7 @@ impl TerminalGuard {
             return;
         }
         let mut stdout = io::stdout();
-        if self.mouse_enabled {
-            let _ = crossterm::execute!(stdout, DisableMouseCapture);
-        }
-        let _ = crossterm::execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = crossterm::execute!(stdout, DisableBracketedPaste);
         let _ = disable_raw_mode();
         self.suspended = true;
     }
@@ -84,27 +71,9 @@ impl TerminalGuard {
         }
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        crossterm::execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
-        if self.mouse_enabled {
-            crossterm::execute!(stdout, EnableMouseCapture)?;
-        }
+        crossterm::execute!(stdout, EnableBracketedPaste)?;
         self.suspended = false;
         Ok(())
-    }
-
-    fn set_mouse(&mut self, enabled: bool) {
-        if self.mouse_enabled == enabled {
-            return;
-        }
-        let mut stdout = io::stdout();
-        if !self.suspended {
-            if enabled {
-                let _ = crossterm::execute!(stdout, EnableMouseCapture);
-            } else {
-                let _ = crossterm::execute!(stdout, DisableMouseCapture);
-            }
-        }
-        self.mouse_enabled = enabled;
     }
 }
 
@@ -116,19 +85,17 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Full-screen `AlternateScreen` `ratatui` TUI:
+/// Codex/Claude-Code-style `Viewport::Inline` `ratatui` TUI:
+/// - Native terminal scrollback (`insert_before`): mouse wheel scroll & drag-to-copy work simultaneously.
 /// - Zero-config onboarding (`/connect` for PKCE OAuth or masked API keys, `/disconnect`).
 /// - Self-updating model catalog (`~/.cache/baekji/models_cache.json`, 24h background refresh + `/model refresh`).
-/// - Cleanly separated Model vs Thinking UI (only model-supported thinking levels shown in `/thinking`).
+/// - Interactive `ask_user` tool (TUI-only; headless `-p` keeps pure 4-tool `<1k` contract).
 pub async fn run_inline_tui(kernel: &mut AgentKernel, auth_store: &AuthStore) -> Result<()> {
-    // Keep terminal-native mouse drag selection/copy enabled by default; users can toggle `/mouse` for wheel capture.
-    let mut guard = TerminalGuard::enter(false)?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
+    let mut guard = TerminalGuard::enter()?;
+    let mut terminal = InlineTerminal::enter()?;
 
     let res = tui_loop(&mut terminal, kernel, auth_store, &mut guard).await;
-    let _ = terminal.show_cursor();
+    let _ = terminal.finish_cleanly();
     drop(guard);
     res
 }
@@ -147,8 +114,8 @@ struct LastToolCard {
     preview: Vec<String>,
 }
 
-async fn tui_loop<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+async fn tui_loop(
+    terminal: &mut InlineTerminal,
     kernel: &mut AgentKernel,
     auth_store: &AuthStore,
     guard: &mut TerminalGuard,
@@ -187,14 +154,12 @@ async fn tui_loop<B: ratatui::backend::Backend>(
     spawn_file_scan(kernel.cwd().to_path_buf(), file_tx.clone());
 
     let mut popup: Option<CompletionPopup> = None;
-    let mut suggestions: Option<SuggestionPicker> = None;
     let mut secret_prompt_provider: Option<String> = None;
     let mut show_trace = false;
     let mut expand_tools = false;
     let mut last_tool_card: Option<LastToolCard> = None;
     let mut pending_images: Vec<PendingImage> = Vec::new();
     let mut last_empty_esc: Option<Instant> = None;
-    let mut mouse_enabled = false;
     let mut last_assistant_text = String::new();
     let mut status_note = if kernel.is_provider_configured() {
         "Ready".to_string()
@@ -243,14 +208,13 @@ async fn tui_loop<B: ratatui::backend::Backend>(
                 &mut history,
                 &mut queued_prompts,
                 &mut secret_prompt_provider,
-                &mut suggestions,
+                &file_index,
                 &repo_loc,
                 &hdr,
                 &mut show_trace,
                 &mut expand_tools,
                 &mut last_tool_card,
                 &mut pending_images,
-                &mut mouse_enabled,
                 &mut last_assistant_text,
                 &mut status_note,
                 &file_tx,
@@ -268,19 +232,16 @@ async fn tui_loop<B: ratatui::backend::Backend>(
             let hdr = build_header_parts(kernel, &catalog, &repo_loc);
             let screen = build_idle_screen(
                 kernel,
-                &transcript,
                 &input,
                 secret_prompt_provider.as_deref(),
                 popup.as_ref(),
-                suggestions.as_ref(),
                 &hdr,
                 show_trace,
                 expand_tools,
-                mouse_enabled,
                 queued_prompts.len(),
                 &status_note,
             );
-            draw_screen(terminal, &mut transcript, &screen)?;
+            terminal.draw(&mut transcript, &screen)?;
             dirty = false;
         }
 
@@ -396,7 +357,6 @@ async fn tui_loop<B: ratatui::backend::Backend>(
                     }
                 }
                 Event::Resize(_, _) => {
-                    terminal.clear()?;
                     dirty = true;
                 }
                 _ => {}
@@ -406,7 +366,6 @@ async fn tui_loop<B: ratatui::backend::Backend>(
 
         match ev {
             Event::Paste(pasted) => {
-                suggestions = None;
                 if pasted.is_empty() {
                     status_note = attach_clipboard_image(&mut input, &mut pending_images);
                 } else {
@@ -415,70 +374,11 @@ async fn tui_loop<B: ratatui::backend::Backend>(
                 }
                 dirty = true;
             }
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => {
-                    transcript.scroll_up(3);
-                    dirty = true;
-                }
-                MouseEventKind::ScrollDown => {
-                    transcript.scroll_down(3);
-                    dirty = true;
-                }
-                _ => {}
-            },
             Event::Key(key) => {
                 if key.kind == KeyEventKind::Release {
                     continue;
                 }
                 dirty = true;
-                if handle_scroll_key(&mut transcript, key) {
-                    continue;
-                }
-                if popup.is_none() && input.is_empty() {
-                    match handle_suggestion_key(&mut suggestions, &mut input, key) {
-                        SuggestionKeyOutcome::Ignored => {}
-                        SuggestionKeyOutcome::Consumed => continue,
-                        SuggestionKeyOutcome::SubmitNow(reply) => {
-                            if process_submitted_input(
-                                terminal,
-                                &mut transcript,
-                                kernel,
-                                auth_store,
-                                &catalog,
-                                &catalog_cfg,
-                                include_local,
-                                &cat_tx,
-                                &mut events,
-                                guard,
-                                &mut input,
-                                &mut history,
-                                &mut queued_prompts,
-                                &mut secret_prompt_provider,
-                                &mut suggestions,
-                                &repo_loc,
-                                &hdr,
-                                &mut show_trace,
-                                &mut expand_tools,
-                                &mut last_tool_card,
-                                &mut pending_images,
-                                &mut mouse_enabled,
-                                &mut last_assistant_text,
-                                &mut status_note,
-                                &file_tx,
-                                &reply,
-                            )
-                            .await?
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                // Any normal typing dismisses the suggestion picker cleanly
-                if suggestions.is_some() {
-                    suggestions = None;
-                }
                 match handle_popup_key(&mut popup, &mut input, key) {
                     PopupKeyOutcome::Ignored => {}
                     PopupKeyOutcome::Navigated | PopupKeyOutcome::Dismissed => continue,
@@ -503,14 +403,13 @@ async fn tui_loop<B: ratatui::backend::Backend>(
                             &mut history,
                             &mut queued_prompts,
                             &mut secret_prompt_provider,
-                            &mut suggestions,
+                            &file_index,
                             &repo_loc,
                             &hdr,
                             &mut show_trace,
                             &mut expand_tools,
                             &mut last_tool_card,
                             &mut pending_images,
-                            &mut mouse_enabled,
                             &mut last_assistant_text,
                             &mut status_note,
                             &file_tx,
@@ -592,9 +491,8 @@ async fn tui_loop<B: ratatui::backend::Backend>(
                     }
                     IdleAction::ClearScreen => {
                         last_empty_esc = None;
-                        transcript.clear();
+                        terminal.clear_all(&mut transcript)?;
                         push_welcome_card(&mut transcript, kernel, auth_store, &catalog, &repo_loc);
-                        terminal.clear()?;
                         status_note = "Cleared viewport".into();
                     }
                     IdleAction::Quit => break,
@@ -616,14 +514,13 @@ async fn tui_loop<B: ratatui::backend::Backend>(
                             &mut history,
                             &mut queued_prompts,
                             &mut secret_prompt_provider,
-                            &mut suggestions,
+                            &file_index,
                             &repo_loc,
                             &hdr,
                             &mut show_trace,
                             &mut expand_tools,
                             &mut last_tool_card,
                             &mut pending_images,
-                            &mut mouse_enabled,
                             &mut last_assistant_text,
                             &mut status_note,
                             &file_tx,
@@ -637,7 +534,6 @@ async fn tui_loop<B: ratatui::backend::Backend>(
                 }
             }
             Event::Resize(_, _) => {
-                terminal.clear()?;
                 dirty = true;
             }
             _ => {}
@@ -759,8 +655,8 @@ fn spawn_catalog_refresh(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn process_submitted_input<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+async fn process_submitted_input(
+    terminal: &mut InlineTerminal,
     transcript: &mut Transcript,
     kernel: &mut AgentKernel,
     auth_store: &AuthStore,
@@ -774,14 +670,13 @@ async fn process_submitted_input<B: ratatui::backend::Backend>(
     history: &mut PromptHistory,
     queued_prompts: &mut VecDeque<String>,
     secret_prompt_provider: &mut Option<String>,
-    suggestions: &mut Option<SuggestionPicker>,
+    file_index: &FileIndex,
     repo_loc: &str,
     hdr: &HeaderParts,
     show_trace: &mut bool,
     expand_tools: &mut bool,
     last_tool_card: &mut Option<LastToolCard>,
     pending_images: &mut Vec<PendingImage>,
-    mouse_enabled: &mut bool,
     last_assistant_text: &mut String,
     status_note: &mut String,
     file_tx: &mpsc::UnboundedSender<FileIndex>,
@@ -791,7 +686,6 @@ async fn process_submitted_input<B: ratatui::backend::Backend>(
     if trimmed.is_empty() {
         return Ok(false);
     }
-    *suggestions = None;
     history.push(trimmed.to_string());
 
     if let Some(shell_cmd) = trimmed.strip_prefix('!') {
@@ -839,30 +733,14 @@ async fn process_submitted_input<B: ratatui::backend::Backend>(
                 )));
                 transcript.scroll_to_bottom();
             }
-            SlashOutcome::ToggleMouse => {
-                *mouse_enabled = !*mouse_enabled;
-                guard.set_mouse(*mouse_enabled);
-                *status_note = if *mouse_enabled {
-                    "Mouse wheel scroll: ON (Shift+drag to select)".into()
-                } else {
-                    "Mouse capture: OFF (native drag select; use PgUp/PgDn)".into()
-                };
-                transcript.push_line(Line::from(Span::styled(
-                    format!("  ℹ {status_note}"),
-                    Style::default().fg(Color::DarkGray),
-                )));
-                transcript.scroll_to_bottom();
-            }
             SlashOutcome::SetTheme(mode) => {
                 theme::set_mode(mode);
                 save_kernel_preferences(kernel);
-                rebuild_transcript_from_session(transcript, kernel, auth_store, catalog, repo_loc);
                 transcript.push_line(Line::from(Span::styled(
                     format!("  ✓ color theme -> {}", mode.as_str()),
                     Style::default().fg(theme::green()),
                 )));
                 transcript.scroll_to_bottom();
-                terminal.clear()?;
                 *status_note = format!("Theme: {}", mode.as_str());
             }
             SlashOutcome::RewindLastTurn => {
@@ -874,9 +752,8 @@ async fn process_submitted_input<B: ratatui::backend::Backend>(
                 *status_note = attach_clipboard_image(input, pending_images);
             }
             SlashOutcome::ClearScreen => {
-                transcript.clear();
+                terminal.clear_all(transcript)?;
                 push_welcome_card(transcript, kernel, auth_store, catalog, repo_loc);
-                terminal.clear()?;
                 *status_note = "Cleared viewport".into();
             }
             SlashOutcome::RefreshCatalog => {
@@ -900,6 +777,7 @@ async fn process_submitted_input<B: ratatui::backend::Backend>(
                 *status_note = format!("Enter API key for {provider} (masked)");
             }
             SlashOutcome::ConnectOAuth { device_code } => {
+                terminal.suspend_for_external_io()?;
                 guard.suspend();
                 println!("\n[baekji /connect] Starting official OpenAI PKCE OAuth login...");
                 let pkce = OpenAiPkceClient::new(kernel.config().oauth.clone(), auth_store.clone());
@@ -909,7 +787,7 @@ async fn process_submitted_input<B: ratatui::backend::Backend>(
                     pkce.login_browser().await
                 };
                 guard.resume()?;
-                terminal.clear()?;
+                terminal.resume_after_external_io()?;
                 match res {
                     Ok(creds) => {
                         let msg =
@@ -948,10 +826,13 @@ async fn process_submitted_input<B: ratatui::backend::Backend>(
     }
 
     let wire_prompt = expand_pending_image_tokens(trimmed, pending_images);
-    let (note, final_text) = run_agent_turn(
+    let (note, final_text, should_quit) = run_agent_turn(
         terminal,
         transcript,
         kernel,
+        auth_store,
+        catalog,
+        file_index,
         events,
         input,
         queued_prompts,
@@ -959,26 +840,27 @@ async fn process_submitted_input<B: ratatui::backend::Backend>(
         show_trace,
         expand_tools,
         last_tool_card,
+        last_assistant_text,
         trimmed,
         &wire_prompt,
     )
     .await?;
     *status_note = note;
     if !final_text.is_empty() {
-        *last_assistant_text = final_text.clone();
-        if queued_prompts.is_empty() {
-            *suggestions = extract_suggestions(&final_text);
-        }
+        *last_assistant_text = final_text;
     }
     spawn_file_scan(kernel.cwd().to_path_buf(), file_tx.clone());
-    Ok(false)
+    Ok(should_quit)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_agent_turn<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+async fn run_agent_turn(
+    terminal: &mut InlineTerminal,
     transcript: &mut Transcript,
     kernel: &mut AgentKernel,
+    auth_store: &AuthStore,
+    catalog: &ModelCatalog,
+    file_index: &FileIndex,
     events: &mut EventStream,
     input: &mut InputBuffer,
     queued_prompts: &mut VecDeque<String>,
@@ -986,9 +868,10 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
     show_trace: &mut bool,
     expand_tools: &mut bool,
     last_tool_card: &mut Option<LastToolCard>,
+    last_assistant_text: &str,
     display_text: &str,
     wire_prompt: &str,
-) -> Result<(String, String)> {
+) -> Result<(String, String, bool)> {
     transcript.push_lines(format_user_message_lines(display_text));
     transcript.scroll_to_bottom();
 
@@ -996,11 +879,24 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
     let cost_badge = kernel.cache_meter().format_cost_badge();
     let cache_badge = kernel.cache_meter().format_badge();
     let verify_badge = kernel.verify_state().format_badge();
+    let active_provider = kernel.active_model().provider.clone();
+    let active_model_id = kernel.active_model().model_id.clone();
+    let active_thinking = kernel.active_model().thinking;
+    let supported_levels = catalog.supported_thinking_levels(&active_provider, &active_model_id);
+    let approval_mode = kernel.approval_mode();
+    let skills: Vec<(String, String)> = kernel
+        .skills()
+        .list()
+        .into_iter()
+        .map(|s| (s.name.clone(), s.description.clone()))
+        .collect();
 
     let cancel = CancellationToken::new();
     let (dtx, mut drx) = mpsc::unbounded_channel();
     let (atx, mut arx) = mpsc::unbounded_channel::<ApprovalRequest>();
+    let (qtx, mut qrx) = mpsc::unbounded_channel::<UserQuestionRequest>();
     kernel.set_approval_sender(Some(atx));
+    kernel.enable_interactive_ask_user(qtx);
 
     let mut md = MarkdownStreamRenderer::default();
     if let Ok(sz) = terminal.size() {
@@ -1008,6 +904,9 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
     }
     let mut active_tools: HashMap<String, (String, String)> = HashMap::new();
     let mut pending_approval: Option<ApprovalRequest> = None;
+    let mut pending_question: Option<ActiveQuestionPrompt> = None;
+    let mut busy_popup: Option<CompletionPopup> = None;
+    let mut should_quit = false;
     let mut thinking_buf = String::new();
     let mut thinking_chars: usize = 0;
     let mut live_headline = "Thinking...".to_string();
@@ -1031,13 +930,14 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
             let status_left = format!(
                 "Running {elapsed:.1}s{q_part} · {ctx_badge} · {cost_badge} · {cache_badge} · {verify_badge}"
             );
-            let status_right = if pending_approval.is_some() {
-                "y Allow once · a Allow always · n/Esc Deny".to_string()
+            let status_right = if pending_question.is_some() {
+                "↑↓ move · Enter select · Esc cancel".to_string()
+            } else if pending_approval.is_some() {
+                "y Allow once · a Always allow · n/Esc Deny".to_string()
             } else {
                 format!(
-                    "Esc cancel · Ctrl+T trace:{} · scroll: {}",
-                    if *show_trace { "on" } else { "off" },
-                    transcript.scroll_badge()
+                    "Esc cancel · Ctrl+T trace:{} · / commands work live",
+                    if *show_trace { "on" } else { "off" }
                 )
             };
             let screen = ScreenState {
@@ -1056,8 +956,12 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                 live_tail,
                 input,
                 secret_prompt_provider: None,
-                completion: None,
-                suggestions: None,
+                completion: if pending_question.is_none() && pending_approval.is_none() {
+                    busy_popup.as_ref()
+                } else {
+                    None
+                },
+                pending_question: pending_question.as_ref(),
                 pending_approval: pending_approval.as_ref().map(|r| ApprovalView {
                     tool_name: r.tool_name.as_str(),
                     summary: r.summary.as_str(),
@@ -1065,16 +969,23 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                     suggested_prefix: r.suggested_prefix.as_deref(),
                 }),
             };
-            draw_screen(terminal, transcript, &screen)?;
+            terminal.draw(transcript, &screen)?;
 
             tokio::select! {
                 res = &mut run_fut => break res,
                 _ = tick.tick() => {
                     spinner_tick = spinner_tick.wrapping_add(1);
                 }
+                Some(qreq) = qrx.recv(), if pending_question.is_none() => {
+                    transcript.push_lines(md.flush());
+                    live_headline = "Waiting for your answer...".into();
+                    busy_popup = None;
+                    pending_question = Some(ActiveQuestionPrompt::new(qreq));
+                }
                 Some(req) = arx.recv(), if pending_approval.is_none() => {
                     transcript.push_lines(md.flush());
                     live_headline = format!("Awaiting approval for {}...", req.tool_name);
+                    busy_popup = None;
                     pending_approval = Some(req);
                 }
                 Some(delta) = drx.recv() => {
@@ -1173,7 +1084,9 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                 Some(Ok(ev)) = events.next() => {
                     match ev {
                         Event::Paste(pasted) => {
-                            if pending_approval.is_none() {
+                            if let Some(ref mut q) = pending_question {
+                                q.insert_paste(&pasted);
+                            } else if pending_approval.is_none() {
                                 input.insert_str(&pasted);
                             }
                         }
@@ -1181,7 +1094,46 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                             if k.kind == KeyEventKind::Release {
                                 continue;
                             }
-                            if handle_scroll_key(transcript, k) {
+                            if let Some(ref mut q) = pending_question {
+                                match q.handle_key(k) {
+                                    QuestionAction::Continue => {}
+                                    QuestionAction::Submitted(answers) => {
+                                        for a in &answers {
+                                            let mut vals = a.selected.clone();
+                                            if let Some(c) = &a.custom_text
+                                                && !c.trim().is_empty()
+                                            {
+                                                vals.push(c.trim().to_string());
+                                            }
+                                            transcript.push_line(Line::from(vec![
+                                                Span::styled(
+                                                    "  ? ",
+                                                    Style::default()
+                                                        .fg(theme::accent())
+                                                        .add_modifier(Modifier::BOLD),
+                                                ),
+                                                Span::styled(
+                                                    format!("{} → ", a.question),
+                                                    Style::default().fg(theme::muted()),
+                                                ),
+                                                Span::styled(
+                                                    vals.join(", "),
+                                                    Style::default().fg(theme::green()),
+                                                ),
+                                            ]));
+                                        }
+                                        pending_question = None;
+                                        live_headline = "Resuming with your answer...".into();
+                                    }
+                                    QuestionAction::Cancelled => {
+                                        transcript.push_line(Line::from(Span::styled(
+                                            "  ✗ question cancelled",
+                                            Style::default().fg(theme::red()),
+                                        )));
+                                        pending_question = None;
+                                        live_headline = "Continuing...".into();
+                                    }
+                                }
                                 continue;
                             }
                             if let Some(ref cur_req) = pending_approval {
@@ -1239,39 +1191,128 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                                 }
                                 continue;
                             }
-                            if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                                *show_trace = !*show_trace;
-                            } else if k.code == KeyCode::Char('o') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                                *expand_tools = !*expand_tools;
-                            } else if k.code == KeyCode::Esc
-                                || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
-                            {
-                                cancel.cancel();
-                                queued_prompts.clear();
-                                live_headline = "Cancelling active turn...".into();
-                                transcript.push_line(Line::from(Span::styled(
-                                    "  [cancelling active turn...]",
-                                    Style::default().fg(Color::Red),
-                                )));
-                            } else if let Some(queued_text) = handle_busy_input_key(input, k) {
-                                let trimmed_q = queued_text.trim();
+
+                            // Allow live `/` completion popup while streaming
+                            let submitted_busy = match handle_popup_key(&mut busy_popup, input, k) {
+                                PopupKeyOutcome::Navigated | PopupKeyOutcome::Dismissed => continue,
+                                PopupKeyOutcome::Applied => {
+                                    busy_popup = if input.text().starts_with('/') {
+                                        completion::compute_completion_with_state(
+                                            input,
+                                            catalog,
+                                            auth_store,
+                                            &active_provider,
+                                            &active_model_id,
+                                            active_thinking,
+                                            &supported_levels,
+                                            approval_mode,
+                                            &skills,
+                                            file_index,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    continue;
+                                }
+                                PopupKeyOutcome::SubmitNow(text) => Some(text),
+                                PopupKeyOutcome::Ignored => {
+                                    if k.code == KeyCode::Char('t')
+                                        && k.modifiers.contains(KeyModifiers::CONTROL)
+                                    {
+                                        *show_trace = !*show_trace;
+                                        None
+                                    } else if k.code == KeyCode::Char('o')
+                                        && k.modifiers.contains(KeyModifiers::CONTROL)
+                                    {
+                                        *expand_tools = !*expand_tools;
+                                        None
+                                    } else if k.code == KeyCode::Esc
+                                        || (k.code == KeyCode::Char('c')
+                                            && k.modifiers.contains(KeyModifiers::CONTROL))
+                                    {
+                                        cancel.cancel();
+                                        queued_prompts.clear();
+                                        busy_popup = None;
+                                        live_headline = "Cancelling active turn...".into();
+                                        transcript.push_line(Line::from(Span::styled(
+                                            "  [cancelling active turn...]",
+                                            Style::default().fg(Color::Red),
+                                        )));
+                                        None
+                                    } else {
+                                        let out = handle_busy_input_key(input, k);
+                                        if out.is_none() {
+                                            busy_popup = if input.text().starts_with('/') {
+                                                completion::compute_completion_with_state(
+                                                    input,
+                                                    catalog,
+                                                    auth_store,
+                                                    &active_provider,
+                                                    &active_model_id,
+                                                    active_thinking,
+                                                    &supported_levels,
+                                                    approval_mode,
+                                                    &skills,
+                                                    file_index,
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                        out
+                                    }
+                                }
+                            };
+
+                            if let Some(raw_submitted) = submitted_busy {
+                                busy_popup = None;
+                                let trimmed_q = raw_submitted.trim();
                                 if !trimmed_q.is_empty() {
-                                    queued_prompts.push_back(trimmed_q.to_string());
-                                    transcript.push_line(Line::from(Span::styled(
-                                        format!("  ⏱ queued (#{}) › {trimmed_q}", queued_prompts.len()),
-                                        Style::default().fg(Color::Yellow),
-                                    )));
+                                    // Instant UI slash commands run immediately without waiting for turn end!
+                                    if trimmed_q.starts_with('/')
+                                        && let Some(outcome) = try_handle_busy_slash_command(
+                                            transcript,
+                                            last_assistant_text,
+                                            trimmed_q,
+                                        )
+                                    {
+                                        match outcome {
+                                            SlashOutcome::Quit => {
+                                                should_quit = true;
+                                                cancel.cancel();
+                                                queued_prompts.clear();
+                                                live_headline = "Exiting...".into();
+                                            }
+                                            SlashOutcome::ClearScreen => {
+                                                let _ = terminal.clear_all(transcript);
+                                            }
+                                            SlashOutcome::ToggleTrace => {
+                                                *show_trace = !*show_trace;
+                                            }
+                                            SlashOutcome::SetTheme(m) => {
+                                                theme::set_mode(m);
+                                                transcript.push_line(Line::from(Span::styled(
+                                                    format!("  ✓ color theme -> {}", m.as_str()),
+                                                    Style::default().fg(theme::green()),
+                                                )));
+                                            }
+                                            _ => {}
+                                        }
+                                    } else {
+                                        queued_prompts.push_back(trimmed_q.to_string());
+                                        transcript.push_line(Line::from(Span::styled(
+                                            format!(
+                                                "  ⏱ queued (#{}) › {trimmed_q}",
+                                                queued_prompts.len()
+                                            ),
+                                            Style::default().fg(Color::Yellow),
+                                        )));
+                                    }
                                 }
                             }
                         }
-                        Event::Mouse(m) => match m.kind {
-                            MouseEventKind::ScrollUp => transcript.scroll_up(3),
-                            MouseEventKind::ScrollDown => transcript.scroll_down(3),
-                            _ => {}
-                        },
                         Event::Resize(w, _) => {
                             md.set_max_width(w.saturating_sub(6) as usize);
-                            terminal.clear()?;
                         }
                         _ => {}
                     }
@@ -1280,6 +1321,7 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
         }
     };
     kernel.set_approval_sender(None);
+    kernel.set_question_sender(None);
 
     if !thinking_buf.is_empty() && *show_trace {
         transcript.push_lines(format_thinking_lines(&thinking_buf));
@@ -1300,6 +1342,7 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
             Ok((
                 format!("Done in {elapsed:.1}s ({} steps)", rep.telemetry.steps),
                 rep.final_text,
+                should_quit,
             ))
         }
         Err(e) => {
@@ -1309,7 +1352,7 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                     .fg(theme::red())
                     .add_modifier(Modifier::BOLD),
             )));
-            Ok((format!("Error: {e}"), String::new()))
+            Ok((format!("Error: {e}"), String::new(), should_quit))
         }
     }
 }
@@ -1481,23 +1524,15 @@ fn format_ctx_badge(kernel: &AgentKernel) -> (String, bool) {
 #[allow(clippy::too_many_arguments)]
 fn build_idle_screen<'a>(
     kernel: &AgentKernel,
-    transcript: &Transcript,
     input: &'a InputBuffer,
     secret_prompt_provider: Option<&'a str>,
     popup: Option<&'a CompletionPopup>,
-    suggestions: Option<&'a SuggestionPicker>,
     hdr: &HeaderParts,
     show_trace: bool,
     expand_tools: bool,
-    mouse_enabled: bool,
     queued_count: usize,
     status_note: &str,
 ) -> ScreenState<'a> {
-    let scroll_part = if transcript.is_pinned_bottom() {
-        String::new()
-    } else {
-        format!(" · scroll:{}", transcript.scroll_badge())
-    };
     let mode_part = match kernel.approval_mode() {
         ApprovalMode::FullAuto => String::new(),
         other if !status_note.starts_with("Mode:") => format!(" · mode:{}", other.as_str()),
@@ -1511,7 +1546,7 @@ fn build_idle_screen<'a>(
     let (ctx_badge, ctx_warn) = format_ctx_badge(kernel);
     let cost_badge = kernel.cache_meter().format_cost_badge();
     let status_left = format!(
-        "{status_note}{mode_part}{undo_part} · {ctx_badge} · {cost_badge} · {}{scroll_part}",
+        "{status_note}{mode_part}{undo_part} · {ctx_badge} · {cost_badge} · {}",
         kernel.cache_meter().format_badge()
     );
     let status_right = format!(
@@ -1519,7 +1554,6 @@ fn build_idle_screen<'a>(
         if show_trace { " · trace" } else { "" },
         if expand_tools { " · expand" } else { "" }
     );
-    let _ = mouse_enabled;
     ScreenState {
         header_model: hdr.model.clone(),
         header_thinking: hdr.thinking.clone(),
@@ -1537,83 +1571,8 @@ fn build_idle_screen<'a>(
         input,
         secret_prompt_provider,
         completion: popup,
-        suggestions,
+        pending_question: None,
         pending_approval: None,
-    }
-}
-
-enum SuggestionKeyOutcome {
-    Ignored,
-    Consumed,
-    SubmitNow(String),
-}
-
-fn handle_suggestion_key(
-    suggestions: &mut Option<SuggestionPicker>,
-    input: &mut InputBuffer,
-    key: KeyEvent,
-) -> SuggestionKeyOutcome {
-    let Some(sug) = suggestions.as_mut() else {
-        return SuggestionKeyOutcome::Ignored;
-    };
-    match key.code {
-        KeyCode::Up => {
-            sug.select_prev();
-            SuggestionKeyOutcome::Consumed
-        }
-        KeyCode::Down => {
-            sug.select_next();
-            SuggestionKeyOutcome::Consumed
-        }
-        KeyCode::Enter
-            if !key.modifiers.contains(KeyModifiers::SHIFT)
-                && !key.modifiers.contains(KeyModifiers::ALT) =>
-        {
-            if let Some(opt) = sug.selected_option().cloned() {
-                *suggestions = None;
-                return SuggestionKeyOutcome::SubmitNow(opt.reply_text);
-            }
-            *suggestions = None;
-            SuggestionKeyOutcome::Consumed
-        }
-        KeyCode::Tab => {
-            if let Some(opt) = sug.selected_option().cloned() {
-                input.set_text(&opt.reply_text);
-            }
-            *suggestions = None;
-            SuggestionKeyOutcome::Consumed
-        }
-        KeyCode::Esc => {
-            *suggestions = None;
-            SuggestionKeyOutcome::Consumed
-        }
-        _ => SuggestionKeyOutcome::Ignored,
-    }
-}
-
-fn handle_scroll_key(transcript: &mut Transcript, key: KeyEvent) -> bool {
-    match key.code {
-        KeyCode::PageUp => {
-            transcript.scroll_up(12);
-            true
-        }
-        KeyCode::PageDown => {
-            transcript.scroll_down(12);
-            true
-        }
-        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-            transcript.scroll_up(3);
-            true
-        }
-        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-            transcript.scroll_down(3);
-            true
-        }
-        KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            transcript.scroll_to_bottom();
-            true
-        }
-        _ => false,
     }
 }
 
@@ -2193,6 +2152,9 @@ fn handle_busy_input_key(input: &mut InputBuffer, key: KeyEvent) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::viewport::draw_screen;
+    use baekji_core::{UserQuestion, UserQuestionOption};
+    use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     #[test]
@@ -2200,7 +2162,7 @@ mod tests {
         let backend = TestBackend::new(90, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut transcript = Transcript::default();
-        transcript.push_line(Line::from("Hello from ah fullscreen transcript"));
+        transcript.push_line(Line::from("Hello from baekji transcript"));
         let mut input = InputBuffer::default();
         input.insert_str("한글 테스트 프롬프트");
         let screen = ScreenState {
@@ -2220,7 +2182,7 @@ mod tests {
             input: &input,
             secret_prompt_provider: None,
             completion: None,
-            suggestions: None,
+            pending_question: None,
             pending_approval: None,
         };
         draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
@@ -2272,7 +2234,7 @@ mod tests {
             input: &input,
             secret_prompt_provider: Some("openrouter"),
             completion: None,
-            suggestions: None,
+            pending_question: None,
             pending_approval: None,
         };
         draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
@@ -2288,34 +2250,49 @@ mod tests {
     }
 
     #[test]
-    fn renders_suggestion_picker_and_user_block_cleanly() {
-        let backend = TestBackend::new(84, 22);
+    fn renders_question_card_and_user_block_cleanly() {
+        let backend = TestBackend::new(84, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut transcript = Transcript::default();
         transcript.push_lines(format_user_message_lines("어느 방향으로 갈까요?"));
-        let picker = extract_suggestions(
-            "어느 안으로 진행할까요?\n- **1안 (추천):** 경량 제안창\n- **2안:** ask_user 도구 추가",
-        )
-        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let q = ActiveQuestionPrompt::new(UserQuestionRequest {
+            questions: vec![UserQuestion {
+                header: Some("Viewport".into()),
+                question: "Which viewport mode?".into(),
+                multi_select: false,
+                options: vec![
+                    UserQuestionOption {
+                        label: "(Recommended) Inline".into(),
+                        description: Some("Native scrollback".into()),
+                    },
+                    UserQuestionOption {
+                        label: "Fullscreen".into(),
+                        description: None,
+                    },
+                ],
+            }],
+            respond: tx,
+        });
         let input = InputBuffer::default();
         let screen = ScreenState {
             header_model: "openai-codex/gpt-6.2-sol".into(),
             header_thinking: "thinking: medium".into(),
             header_thinking_supported: true,
             header_right: "repo".into(),
-            status_left: "Done in 1.2s".into(),
-            status_right: "Shift+Tab thinking · /help".into(),
+            status_left: "Running 1.2s".into(),
+            status_right: "↑↓ move · Enter select · Esc cancel".into(),
             status_warn: false,
-            busy: false,
+            busy: true,
             queued_count: 0,
             spinner_tick: 0,
-            live_headline: String::new(),
+            live_headline: "Waiting for your answer...".into(),
             live_preview: &[],
             live_tail: String::new(),
             input: &input,
             secret_prompt_provider: None,
             completion: None,
-            suggestions: Some(&picker),
+            pending_question: Some(&q),
             pending_approval: None,
         };
         draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
@@ -2326,9 +2303,10 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(rendered.contains("Suggested Replies"));
-        assert!(rendered.contains("1안"));
-        assert!(rendered.contains("2안"));
+        assert!(rendered.contains("Question"));
+        assert!(rendered.contains("Which viewport mode?"));
+        assert!(rendered.contains("(Recommended) Inline"));
+        assert!(rendered.contains("Other"));
     }
 
     #[test]
@@ -2343,7 +2321,7 @@ mod tests {
             header_thinking_supported: true,
             header_right: "repo".into(),
             status_left: "Running 1.0s".into(),
-            status_right: "y Allow once · a Allow always · n/Esc Deny".into(),
+            status_right: "y Allow once · a Always allow · n/Esc Deny".into(),
             status_warn: true,
             busy: true,
             queued_count: 0,
@@ -2354,7 +2332,7 @@ mod tests {
             input: &input,
             secret_prompt_provider: None,
             completion: None,
-            suggestions: None,
+            pending_question: None,
             pending_approval: Some(ApprovalView {
                 tool_name: "bash",
                 summary: "git commit -m 'test'",

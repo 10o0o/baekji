@@ -1,16 +1,19 @@
 use crate::tui::completion::CompletionPopup;
 use crate::tui::input::InputBuffer;
-use crate::tui::suggestions::SuggestionPicker;
+use crate::tui::question_ui::ActiveQuestionPrompt;
 use anyhow::Result;
-use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
-use ratatui::Terminal;
+use crossterm::cursor::MoveTo;
+use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
+use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-};
-use std::io;
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+#[cfg(test)]
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::{Terminal, TerminalOptions, Viewport};
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Runtime-switchable color palette supporting Dark (default), Light (white terminal),
@@ -144,10 +147,12 @@ pub mod theme {
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TRANSCRIPT_LINES: usize = 6000;
 
-/// Scrollable in-memory transcript rendered inside the full-screen `AlternateScreen` viewport.
+/// Transcript buffer supporting both native terminal scrollback (`Viewport::Inline` + `insert_before`)
+/// and in-memory `TestBackend` rendering for unit tests.
 #[derive(Debug, Default)]
 pub struct Transcript {
     lines: Vec<Line<'static>>,
+    pending_flush: Vec<Line<'static>>,
     /// Distance in visual rows above the bottom (`0` = pinned to latest output).
     scroll_from_bottom: usize,
     last_max_scroll: usize,
@@ -155,6 +160,7 @@ pub struct Transcript {
 
 impl Transcript {
     pub fn push_line(&mut self, line: Line<'static>) {
+        self.pending_flush.push(line.clone());
         self.lines.push(line);
         self.trim_cap();
     }
@@ -163,41 +169,24 @@ impl Transcript {
         if lines.is_empty() {
             return;
         }
+        self.pending_flush.extend(lines.iter().cloned());
         self.lines.extend(lines);
         self.trim_cap();
     }
 
+    pub fn take_pending_flush(&mut self) -> Vec<Line<'static>> {
+        std::mem::take(&mut self.pending_flush)
+    }
+
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.pending_flush.clear();
         self.scroll_from_bottom = 0;
         self.last_max_scroll = 0;
     }
 
-    pub fn scroll_up(&mut self, rows: usize) {
-        self.scroll_from_bottom = self
-            .scroll_from_bottom
-            .saturating_add(rows)
-            .min(self.last_max_scroll);
-    }
-
-    pub fn scroll_down(&mut self, rows: usize) {
-        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(rows);
-    }
-
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_from_bottom = 0;
-    }
-
-    pub fn is_pinned_bottom(&self) -> bool {
-        self.scroll_from_bottom == 0
-    }
-
-    pub fn scroll_badge(&self) -> String {
-        if self.scroll_from_bottom == 0 {
-            "bottom".to_string()
-        } else {
-            format!("↑{}", self.scroll_from_bottom)
-        }
     }
 
     fn trim_cap(&mut self) {
@@ -233,10 +222,284 @@ pub struct ScreenState<'a> {
     pub input: &'a InputBuffer,
     pub secret_prompt_provider: Option<&'a str>,
     pub completion: Option<&'a CompletionPopup>,
-    pub suggestions: Option<&'a SuggestionPicker>,
+    pub pending_question: Option<&'a ActiveQuestionPrompt>,
     pub pending_approval: Option<ApprovalView<'a>>,
 }
 
+/// Manages a Codex/Claude-Code-style `Viewport::Inline` terminal with native terminal scrollback.
+/// Committed transcript lines flush via `insert_before` so mouse wheel scrolling, native drag-to-copy,
+/// and terminal search work simultaneously at all times with zero mouse-capture toggle.
+pub struct InlineTerminal {
+    term: Terminal<CrosstermBackend<io::Stdout>>,
+    current_height: u16,
+}
+
+impl InlineTerminal {
+    pub fn enter() -> Result<Self> {
+        let mut stdout = io::stdout();
+        crossterm::execute!(stdout, Clear(ClearType::All), MoveTo(0, 0))?;
+        let initial_h = 4u16;
+        let term = Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(initial_h),
+            },
+        )?;
+        Ok(Self {
+            term,
+            current_height: initial_h,
+        })
+    }
+
+    pub fn size(&self) -> io::Result<ratatui::layout::Size> {
+        self.term.size()
+    }
+
+    pub fn clear_all(&mut self, transcript: &mut Transcript) -> Result<()> {
+        transcript.clear();
+        let mut stdout = io::stdout();
+        crossterm::execute!(stdout, Clear(ClearType::All), MoveTo(0, 0))?;
+        self.current_height = 4;
+        self.term = Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(self.current_height),
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn suspend_for_external_io(&mut self) -> Result<()> {
+        self.term.clear()?;
+        let _ = self.term.show_cursor();
+        Ok(())
+    }
+
+    pub fn resume_after_external_io(&mut self) -> Result<()> {
+        self.current_height = 4;
+        self.term = Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(self.current_height),
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_cleanly(&mut self) -> Result<()> {
+        let _ = self.term.clear();
+        let _ = self.term.show_cursor();
+        Ok(())
+    }
+
+    pub fn draw(&mut self, transcript: &mut Transcript, state: &ScreenState<'_>) -> Result<()> {
+        let _ = crossterm::execute!(io::stdout(), BeginSynchronizedUpdate);
+        let res = self.draw_inner(transcript, state);
+        let _ = crossterm::execute!(io::stdout(), EndSynchronizedUpdate);
+        res
+    }
+
+    /// Flushes committed styled lines directly above the inline viewport as native UTF-8 ANSI
+    /// text (bypassing `ratatui::Terminal::insert_before`'s CJK double-width cell spacing bug
+    /// and avoiding right-padded trailing whitespace on terminal drag-to-copy).
+    fn flush_lines_above(&mut self, lines: &[Line<'static>], next_height: u16) -> Result<()> {
+        self.term.clear()?;
+        let mut out = String::with_capacity(lines.len().saturating_mul(96));
+        for line in lines {
+            format_line_ansi_into(line, " ", &mut out);
+            out.push_str("\r\n");
+        }
+        let mut stdout = io::stdout();
+        stdout.write_all(out.as_bytes())?;
+        stdout.flush()?;
+        self.term = Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(next_height),
+            },
+        )?;
+        self.current_height = next_height;
+        Ok(())
+    }
+
+    fn draw_inner(&mut self, transcript: &mut Transcript, state: &ScreenState<'_>) -> Result<()> {
+        let size = self.term.size()?;
+        let term_w = size.width;
+        let term_h = size.height;
+
+        // 1. Compute exact needed height for the live bottom inline region first so a pending
+        //    history flush and a viewport resize share a single atomic clear + re-anchor.
+        let padded_width = term_w.saturating_sub(2).max(10);
+        let input_text_width = padded_width.saturating_sub(4).max(4);
+        let (_, _, visual_input_rows) = state.input.visual_cursor_and_rows(input_text_width);
+        let max_input_rows = if state.busy { 4 } else { 6 };
+        let input_box_height = visual_input_rows.clamp(1, max_input_rows) + 2;
+
+        let question_height = state
+            .pending_question
+            .map(|q| q.desired_height())
+            .unwrap_or(0);
+        let approval_height = if question_height > 0 {
+            0u16
+        } else {
+            match state.pending_approval {
+                Some(view) if view.reason.is_some() => 6u16,
+                Some(_) => 5u16,
+                None => 0u16,
+            }
+        };
+        let pop_height = if question_height == 0 && approval_height == 0 {
+            state
+                .completion
+                .map(|pop| (pop.items.len() as u16).clamp(1, 7) + 2)
+                .unwrap_or(0)
+        } else {
+            0u16
+        };
+        let activity_height = if state.busy && question_height == 0 && approval_height == 0 {
+            1u16
+        } else {
+            0u16
+        };
+
+        let mut live_wrapped: Vec<Line<'static>> = Vec::new();
+        if state.busy {
+            let content_w = term_w.saturating_sub(2).max(4) as usize;
+            for line in state.live_preview {
+                wrap_styled_line(line, content_w, &mut live_wrapped);
+            }
+            if !state.live_tail.is_empty() {
+                let live = Line::from(vec![
+                    Span::styled(state.live_tail.clone(), Style::default().fg(theme::text())),
+                    Span::styled("▍", Style::default().fg(theme::accent())),
+                ]);
+                wrap_styled_line(&live, content_w, &mut live_wrapped);
+            }
+            if live_wrapped.len() > 14 {
+                let start = live_wrapped.len() - 14;
+                live_wrapped = live_wrapped[start..].to_vec();
+            }
+        }
+        let live_height = live_wrapped.len() as u16;
+
+        let desired_h = (live_height
+            + activity_height
+            + question_height
+            + approval_height
+            + pop_height
+            + input_box_height
+            + 1)
+        .min(term_h.saturating_sub(1).max(4))
+        .max(4);
+
+        // 2. Flush newly committed lines into native scrollback (or resize viewport if changed).
+        let pending = transcript.take_pending_flush();
+        if !pending.is_empty() && term_w >= 8 {
+            let content_w = term_w.saturating_sub(2).max(4) as usize;
+            let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(pending.len());
+            for line in &pending {
+                wrap_styled_line(line, content_w, &mut wrapped);
+            }
+            self.flush_lines_above(&wrapped, desired_h)?;
+        } else if desired_h != self.current_height {
+            self.term.clear()?;
+            self.term = Terminal::with_options(
+                CrosstermBackend::new(io::stdout()),
+                TerminalOptions {
+                    viewport: Viewport::Inline(desired_h),
+                },
+            )?;
+            self.current_height = desired_h;
+        }
+
+        // 3. Render only the compact live bottom area inside `Viewport::Inline`.
+        self.term.draw(|frame| {
+            let area = frame.area();
+            if area.height < 4 || area.width < 24 {
+                let msg = Paragraph::new("Terminal too small (min 24x4)")
+                    .style(Style::default().fg(theme::muted()));
+                frame.render_widget(msg, area);
+                return;
+            }
+
+            let mut constraints = Vec::new();
+            if live_height > 0 {
+                constraints.push(Constraint::Length(live_height));
+            }
+            if activity_height > 0 {
+                constraints.push(Constraint::Length(activity_height));
+            }
+            if question_height > 0 {
+                constraints.push(Constraint::Length(question_height));
+            } else if approval_height > 0 {
+                constraints.push(Constraint::Length(approval_height));
+            }
+            if pop_height > 0 {
+                constraints.push(Constraint::Length(pop_height));
+            }
+            constraints.push(Constraint::Length(input_box_height));
+            constraints.push(Constraint::Length(1));
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints(constraints)
+                .split(area);
+
+            let mut idx = 0usize;
+            if live_height > 0 {
+                frame.render_widget(
+                    Paragraph::new(live_wrapped.clone()),
+                    inset_h(chunks[idx], 1),
+                );
+                idx += 1;
+            }
+            if activity_height > 0 {
+                render_activity_bar(
+                    frame,
+                    inset_h(chunks[idx], 1),
+                    state.spinner_tick,
+                    &state.live_headline,
+                    state.queued_count,
+                );
+                idx += 1;
+            }
+            if question_height > 0
+                && let Some(q) = state.pending_question
+            {
+                render_question_card(frame, inset_h(chunks[idx], 1), q);
+                idx += 1;
+            } else if approval_height > 0
+                && let Some(view) = state.pending_approval
+            {
+                render_approval_card(frame, inset_h(chunks[idx], 1), view);
+                idx += 1;
+            }
+            if pop_height > 0
+                && let Some(pop) = state.completion
+            {
+                render_completion_popup(frame, inset_h(chunks[idx], 1), pop);
+                idx += 1;
+            }
+            if idx < chunks.len() {
+                render_prompt_box(frame, inset_h(chunks[idx], 1), state);
+                idx += 1;
+            }
+            if idx < chunks.len() {
+                render_footer_bar(
+                    frame,
+                    inset_h(chunks[idx], 1),
+                    &state.status_left,
+                    &state.status_right,
+                    state.busy,
+                    state.status_warn,
+                );
+            }
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub fn draw_screen<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     transcript: &mut Transcript,
@@ -259,24 +522,28 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
         let max_rows = if state.busy { 4 } else { 6 };
         let input_box_height = visual_input_rows.clamp(1, max_rows) + 2;
 
-        let pop_height = if !state.busy {
-            if let Some(pop) = state.completion {
-                (pop.items.len() as u16).clamp(1, 7) + 2
-            } else if let Some(sug) = state.suggestions {
-                (sug.options.len() as u16).clamp(1, 6) + 2
-            } else {
-                0
-            }
+        let question_height = state
+            .pending_question
+            .map(|q| q.desired_height())
+            .unwrap_or(0);
+        let approval_height = if question_height > 0 {
+            0u16
         } else {
-            0
+            match state.pending_approval {
+                Some(view) if view.reason.is_some() => 6u16,
+                Some(_) => 5u16,
+                None => 0u16,
+            }
         };
-
-        let approval_height = match state.pending_approval {
-            Some(view) if view.reason.is_some() => 6u16,
-            Some(_) => 5u16,
-            None => 0u16,
+        let pop_height = if question_height == 0 && approval_height == 0 {
+            state
+                .completion
+                .map(|pop| (pop.items.len() as u16).clamp(1, 7) + 2)
+                .unwrap_or(0)
+        } else {
+            0u16
         };
-        let activity_height = if state.busy && approval_height == 0 {
+        let activity_height = if state.busy && question_height == 0 && approval_height == 0 {
             1u16
         } else {
             0u16
@@ -288,7 +555,9 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
         if activity_height > 0 {
             constraints.push(Constraint::Length(activity_height));
         }
-        if approval_height > 0 {
+        if question_height > 0 {
+            constraints.push(Constraint::Length(question_height));
+        } else if approval_height > 0 {
             constraints.push(Constraint::Length(approval_height));
         }
         if pop_height > 0 {
@@ -324,17 +593,22 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
             idx += 1;
         }
 
-        if let Some(view) = state.pending_approval {
+        if question_height > 0
+            && let Some(q) = state.pending_question
+        {
+            render_question_card(frame, inset_h(chunks[idx], 1), q);
+            idx += 1;
+        } else if approval_height > 0
+            && let Some(view) = state.pending_approval
+        {
             render_approval_card(frame, inset_h(chunks[idx], 1), view);
             idx += 1;
         }
 
-        if pop_height > 0 {
-            if let Some(pop) = state.completion {
-                render_completion_popup(frame, inset_h(chunks[idx], 1), pop);
-            } else if let Some(sug) = state.suggestions {
-                render_suggestion_picker(frame, inset_h(chunks[idx], 1), sug);
-            }
+        if pop_height > 0
+            && let Some(pop) = state.completion
+        {
+            render_completion_popup(frame, inset_h(chunks[idx], 1), pop);
             idx += 1;
         }
 
@@ -367,6 +641,7 @@ fn inset_h(area: Rect, pad: u16) -> Rect {
     }
 }
 
+#[cfg(test)]
 fn render_transcript(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
@@ -712,91 +987,20 @@ fn render_completion_popup(frame: &mut ratatui::Frame<'_>, area: Rect, pop: &Com
     frame.render_widget(widget, area);
 }
 
-fn render_suggestion_picker(frame: &mut ratatui::Frame<'_>, area: Rect, sug: &SuggestionPicker) {
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let visible_slots = area.height.saturating_sub(2).max(1) as usize;
-    let start = if sug.selected >= visible_slots {
-        sug.selected + 1 - visible_slots
-    } else {
-        0
-    };
-    let end = (start + visible_slots).min(sug.options.len());
-
-    let max_label_w = sug.options[start..end]
-        .iter()
-        .map(|o| o.label.width())
-        .max()
-        .unwrap_or(10)
-        .clamp(10, (inner_w / 2).clamp(10, 32));
-
-    let lines: Vec<Line<'_>> = sug.options[start..end]
-        .iter()
-        .enumerate()
-        .map(|(offset, opt)| {
-            let idx = start + offset;
-            let selected = idx == sug.selected;
-            let row_bg = if selected {
-                theme::sel_bg()
-            } else {
-                Color::Reset
-            };
-
-            let bar_span = if selected {
-                Span::styled(
-                    "▎ ",
-                    Style::default()
-                        .fg(theme::amber())
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled("  ", Style::default().bg(row_bg))
-            };
-
-            let label_fit = pad_or_truncate(&opt.label, max_label_w);
-            let label_style = if selected {
-                Style::default()
-                    .fg(theme::text())
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme::amber()).bg(row_bg)
-            };
-
-            let prefix_used = 2 + max_label_w + 2;
-            let detail_budget = inner_w.saturating_sub(prefix_used);
-            let detail_fit = truncate_to_width(&opt.detail, detail_budget);
-            let detail_pad = detail_budget.saturating_sub(detail_fit.width());
-            let detail_style = Style::default()
-                .fg(if selected {
-                    theme::text()
-                } else {
-                    theme::dim()
-                })
-                .bg(row_bg);
-
-            Line::from(vec![
-                bar_span,
-                Span::styled(label_fit, label_style),
-                Span::styled("  ", Style::default().bg(row_bg)),
-                Span::styled(detail_fit, detail_style),
-                Span::styled(" ".repeat(detail_pad), Style::default().bg(row_bg)),
-            ])
-        })
-        .collect();
-
-    let title = format!(
-        " {} · ↑↓ move · Enter send · Tab edit · Esc dismiss ",
-        sug.title
-    );
+fn render_question_card(frame: &mut ratatui::Frame<'_>, area: Rect, q: &ActiveQuestionPrompt) {
+    let inner_w = area.width.saturating_sub(4) as usize;
+    let lines = q.render_lines(inner_w);
+    let title = q.title();
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme::amber()))
+            .border_style(Style::default().fg(theme::accent()))
             .title(Span::styled(
                 truncate_to_width(&title, inner_w),
-                Style::default().fg(theme::amber()),
+                Style::default()
+                    .fg(theme::accent())
+                    .add_modifier(Modifier::BOLD),
             )),
     );
     frame.render_widget(widget, area);
@@ -1063,5 +1267,120 @@ fn pad_or_truncate(s: &str, width: usize) -> String {
         format!("{fitted}{}", " ".repeat(pad))
     } else {
         fitted
+    }
+}
+
+/// Serializes a `ratatui::text::Line` into exact UTF-8 + ANSI SGR escape sequences without
+/// converting through `Buffer` cells (preserving CJK double-width glyphs and avoiding right-pad).
+fn format_line_ansi_into(line: &Line<'_>, left_pad: &str, out: &mut String) {
+    if !left_pad.is_empty() {
+        out.push_str(left_pad);
+    }
+    for span in &line.spans {
+        if span.content.is_empty() {
+            continue;
+        }
+        let style = line.style.patch(span.style);
+        let has_style = write_sgr_style(style, out);
+        for ch in span.content.chars() {
+            if ch != '\r' && ch != '\n' {
+                out.push(ch);
+            }
+        }
+        if has_style {
+            out.push_str("\x1b[0m");
+        }
+    }
+}
+
+fn write_sgr_style(style: Style, out: &mut String) -> bool {
+    let mut codes: Vec<String> = Vec::new();
+    let mods = style.add_modifier;
+    if mods.contains(Modifier::BOLD) {
+        codes.push("1".into());
+    }
+    if mods.contains(Modifier::DIM) {
+        codes.push("2".into());
+    }
+    if mods.contains(Modifier::ITALIC) {
+        codes.push("3".into());
+    }
+    if mods.contains(Modifier::UNDERLINED) {
+        codes.push("4".into());
+    }
+    if mods.contains(Modifier::REVERSED) {
+        codes.push("7".into());
+    }
+    if mods.contains(Modifier::CROSSED_OUT) {
+        codes.push("9".into());
+    }
+    if let Some(fg) = style.fg
+        && let Some(code) = ansi_color_code(fg, false)
+    {
+        codes.push(code);
+    }
+    if let Some(bg) = style.bg
+        && let Some(code) = ansi_color_code(bg, true)
+    {
+        codes.push(code);
+    }
+    if codes.is_empty() {
+        return false;
+    }
+    let _ = write!(out, "\x1b[{}m", codes.join(";"));
+    true
+}
+
+fn ansi_color_code(color: Color, is_bg: bool) -> Option<String> {
+    let base = if is_bg { 40 } else { 30 };
+    let bright = if is_bg { 100 } else { 90 };
+    match color {
+        Color::Reset => None,
+        Color::Black => Some((base).to_string()),
+        Color::Red => Some((base + 1).to_string()),
+        Color::Green => Some((base + 2).to_string()),
+        Color::Yellow => Some((base + 3).to_string()),
+        Color::Blue => Some((base + 4).to_string()),
+        Color::Magenta => Some((base + 5).to_string()),
+        Color::Cyan => Some((base + 6).to_string()),
+        Color::Gray => Some((base + 7).to_string()),
+        Color::DarkGray => Some((bright).to_string()),
+        Color::LightRed => Some((bright + 1).to_string()),
+        Color::LightGreen => Some((bright + 2).to_string()),
+        Color::LightYellow => Some((bright + 3).to_string()),
+        Color::LightBlue => Some((bright + 4).to_string()),
+        Color::LightMagenta => Some((bright + 5).to_string()),
+        Color::LightCyan => Some((bright + 6).to_string()),
+        Color::White => Some((bright + 7).to_string()),
+        Color::Indexed(n) => Some(format!("{};5;{n}", if is_bg { 48 } else { 38 })),
+        Color::Rgb(r, g, b) => Some(format!("{};2;{r};{g};{b}", if is_bg { 48 } else { 38 })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_scrollback_serializer_preserves_korean_without_extra_spaces() {
+        let line = Line::from(vec![
+            Span::styled(
+                "확인한 값 (6-2 \"번호 기록\" 단계)",
+                Style::default()
+                    .fg(Color::Rgb(120, 175, 255))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" · "),
+            Span::styled("이미지", Style::default().fg(Color::Yellow)),
+        ]);
+        let mut out = String::new();
+        format_line_ansi_into(&line, " ", &mut out);
+        assert!(out.starts_with(' '));
+        assert!(out.contains("확인한 값 (6-2 \"번호 기록\" 단계)"));
+        assert!(out.contains("이미지"));
+        assert!(!out.contains("확 인"));
+        assert!(!out.contains("이 미 지"));
+        assert!(out.contains("\x1b[1;38;2;120;175;255m"));
+        assert!(out.ends_with("\x1b[0m"));
     }
 }

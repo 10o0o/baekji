@@ -54,6 +54,10 @@ impl PermissionRules {
             .join("permissions.yaml")
     }
 
+    pub fn repo_path(cwd: &Path) -> PathBuf {
+        cwd.join(".baekji").join("permissions.yaml")
+    }
+
     pub fn load_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)?;
         let parsed: Self = serde_yaml::from_str(&raw)?;
@@ -95,29 +99,75 @@ impl PermissionRules {
         }
     }
 
-    pub fn add_allow_pattern(&mut self, pattern: String) -> bool {
+    pub fn add_rule(&mut self, kind: &str, pattern: String) -> Result<bool> {
         let trimmed = pattern.trim().to_string();
-        if trimmed.is_empty() || self.allow.contains(&trimmed) {
-            return false;
+        if trimmed.is_empty() {
+            anyhow::bail!("permission pattern cannot be empty");
         }
-        self.allow.push(trimmed);
-        true
+        let target = match kind {
+            "allow" => &mut self.allow,
+            "ask" => &mut self.ask,
+            "deny" => &mut self.deny,
+            other => anyhow::bail!("unknown rule kind '{other}' (expected allow, ask, or deny)"),
+        };
+        if target.contains(&trimmed) {
+            return Ok(false);
+        }
+        target.push(trimmed);
+        Ok(true)
     }
 
-    pub fn persist_allow_pattern(path: &Path, pattern: &str) -> Result<()> {
+    pub fn remove_rule(&mut self, pattern: &str) -> bool {
+        let needle = pattern.trim();
+        let before = self.allow.len() + self.ask.len() + self.deny.len();
+        self.allow.retain(|p| p != needle);
+        self.ask.retain(|p| p != needle);
+        self.deny.retain(|p| p != needle);
+        (self.allow.len() + self.ask.len() + self.deny.len()) < before
+    }
+
+    pub fn add_allow_pattern(&mut self, pattern: String) -> bool {
+        self.add_rule("allow", pattern).unwrap_or(false)
+    }
+
+    pub fn persist_rule(path: &Path, kind: &str, pattern: &str) -> Result<bool> {
         let mut current = if path.is_file() {
             Self::load_file(path).unwrap_or_default()
         } else {
             Self::default()
         };
-        if !current.add_allow_pattern(pattern.to_string()) {
-            return Ok(());
+        let added = current.add_rule(kind, pattern.to_string())?;
+        if !added {
+            return Ok(false);
         }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let yaml = serde_yaml::to_string(&current)?;
-        fs::write(path, yaml)?;
+        fs::write(path, serde_yaml::to_string(&current)?)?;
+        Ok(true)
+    }
+
+    pub fn persist_remove_rule(path: &Path, pattern: &str) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let mut current = Self::load_file(path).unwrap_or_default();
+        if !current.remove_rule(pattern) {
+            return Ok(false);
+        }
+        fs::write(path, serde_yaml::to_string(&current)?)?;
+        Ok(true)
+    }
+
+    pub fn persist_reset(path: &Path) -> Result<()> {
+        if path.is_file() {
+            fs::write(path, serde_yaml::to_string(&Self::default())?)?;
+        }
+        Ok(())
+    }
+
+    pub fn persist_allow_pattern(path: &Path, pattern: &str) -> Result<()> {
+        let _ = Self::persist_rule(path, "allow", pattern)?;
         Ok(())
     }
 
@@ -211,6 +261,76 @@ impl ApprovalGate {
 
     pub fn rules(&self) -> &PermissionRules {
         &self.rules
+    }
+
+    pub fn add_rule(
+        &mut self,
+        cwd: &Path,
+        kind: &str,
+        pattern: &str,
+        local: bool,
+    ) -> Result<(bool, PathBuf)> {
+        let path = if local {
+            PermissionRules::repo_path(cwd)
+        } else {
+            self.persist_path
+                .clone()
+                .unwrap_or_else(PermissionRules::default_user_path)
+        };
+        let added = PermissionRules::persist_rule(&path, kind, pattern)?;
+        let _ = self.rules.add_rule(kind, pattern.to_string())?;
+        Ok((added, path))
+    }
+
+    fn reload_rules(&mut self, cwd: &Path) {
+        let mut combined = PermissionRules::default();
+        let user_path = self
+            .persist_path
+            .clone()
+            .unwrap_or_else(PermissionRules::default_user_path);
+        if user_path.is_file()
+            && let Ok(u) = PermissionRules::load_file(&user_path)
+        {
+            combined.merge(u);
+        }
+        let repo_path = PermissionRules::repo_path(cwd);
+        if repo_path.is_file()
+            && let Ok(r) = PermissionRules::load_file(&repo_path)
+        {
+            combined.merge(r);
+        }
+        self.rules = combined;
+    }
+
+    pub fn remove_rule(
+        &mut self,
+        cwd: &Path,
+        pattern: &str,
+        local: bool,
+    ) -> Result<(bool, PathBuf)> {
+        let path = if local {
+            PermissionRules::repo_path(cwd)
+        } else {
+            self.persist_path
+                .clone()
+                .unwrap_or_else(PermissionRules::default_user_path)
+        };
+        let removed_disk = PermissionRules::persist_remove_rule(&path, pattern)?;
+        self.reload_rules(cwd);
+        Ok((removed_disk, path))
+    }
+
+    pub fn reset_rules(&mut self, cwd: &Path, local: bool) -> Result<PathBuf> {
+        let path = if local {
+            PermissionRules::repo_path(cwd)
+        } else {
+            self.persist_path
+                .clone()
+                .unwrap_or_else(PermissionRules::default_user_path)
+        };
+        PermissionRules::persist_reset(&path)?;
+        self.reload_rules(cwd);
+        Ok(path)
     }
 
     pub fn set_sender(&mut self, tx: Option<mpsc::UnboundedSender<ApprovalRequest>>) {
@@ -1067,6 +1187,52 @@ mod tests {
         assert_eq!(
             rules.evaluate_command("git status && git push origin main"),
             RuleMatch::Deny
+        );
+    }
+
+    #[test]
+    fn permission_rules_crud_and_reset_persist_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global_path = tmp.path().join("global-permissions.yaml");
+        let repo_cwd = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_cwd).unwrap();
+
+        let mut gate = ApprovalGate::new(ApprovalMode::AutoEdit)
+            .with_rules(PermissionRules::default(), Some(global_path.clone()));
+
+        let (added, path) = gate
+            .add_rule(&repo_cwd, "allow", "npm test *", false)
+            .unwrap();
+        assert!(added);
+        assert_eq!(path, global_path);
+        assert_eq!(
+            gate.rules().evaluate_command("npm test --watch"),
+            RuleMatch::Allow
+        );
+
+        let (added_local, local_path) = gate
+            .add_rule(&repo_cwd, "deny", "git push *", true)
+            .unwrap();
+        assert!(added_local);
+        assert_eq!(local_path, PermissionRules::repo_path(&repo_cwd));
+        assert_eq!(
+            gate.rules().evaluate_command("git push origin main"),
+            RuleMatch::Deny
+        );
+
+        let (removed, _) = gate.remove_rule(&repo_cwd, "npm test *", false).unwrap();
+        assert!(removed);
+        assert_eq!(
+            gate.rules().evaluate_command("npm test --watch"),
+            RuleMatch::None
+        );
+
+        gate.reset_rules(&repo_cwd, true).unwrap();
+        let cleared = PermissionRules::load_file(&local_path).unwrap();
+        assert!(cleared.allow.is_empty() && cleared.ask.is_empty() && cleared.deny.is_empty());
+        assert_eq!(
+            gate.rules().evaluate_command("git push origin main"),
+            RuleMatch::None
         );
     }
 }

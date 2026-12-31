@@ -18,7 +18,7 @@
 
 - **제대로 만든 4개의 도구:** `read`(중복 읽기 방지 + 심볼 아웃라인), 인프로세스 `grep`(`ripgrep`), 무상태 `bash`(즉시 `stdin` EOF · `&` 백그라운드 프로세스 보존 · 15초 무폴링 비동기 분리 · 통과한 테스트 출력 자동 압축), 4-pass 퍼지 `apply_patch`만 남겼습니다.
 - **네이티브 와이어 직결:** 중간 래퍼 없이 OpenAI Responses(WebSocket + SSE 폴백 + Codex Lark Grammar), OpenAI Chat Completions(`reasoning_content` 보존), Anthropic Messages(프롬프트 캐시 브레이크포인트)와 직접 대화합니다.
-- **터미널에서 바로 편한 TUI:** 스트리밍 중에도 깨지지 않는 실시간 표 렌더링, 클립보드 이미지 인라인 붙여넣기(`Alt+V` / `Ctrl+V` → `[Image #N]`), 읽기·로컬 테스트는 자동 통과시키는 안전한 `auto-edit` 승인 게이트, `/undo` · `/rewind`, 분기형 `.jsonl` 세션, 0토큰 셸 훅, 기본 드래그 복사까지 실전에 필요한 것만 담았습니다.
+- **터미널에서 바로 편한 TUI:** 네이티브 터미널 스크롤백과 드래그 복사가 항상 동시에 동작하는 인라인 뷰포트, 스트리밍 중에도 깨지지 않는 실시간 표 렌더링, 구조화된 `ask_user` 인터랙티브 질문 카드(TUI 전용), 클립보드 이미지 인라인 붙여넣기(`Alt+V` / `Ctrl+V` → `[Image #N]`), OS 샌드박스 기반 `auto-edit` 승인 게이트, `/undo` · `/rewind`, 분기형 `.jsonl` 세션, 0토큰 셸 훅까지 실전에 필요한 것만 담았습니다.
 - **의도적으로 덜어낸 것:** 무거운 플러그인 런타임, 수만 토큰짜리 프롬프트 세금, Node.js/Python 의존성, 타사 도구 인증 파일 탈취는 넣지 않았습니다.
 
 ## 벤치마크
@@ -148,10 +148,9 @@ TUI에서 `/connect`를 실행하거나 표준 API 키 환경변수를 설정하
 | `/fork` / `/tree` / `/resume` | `.jsonl` 세션 트리 분기 및 이어하기 |
 | `/review [--claude]` | 현재 모델(또는 격리 `claude -p`)로 읽기전용 diff 리뷰 |
 | `/hooks` | 활성 `pre_tool` / `post_edit` 셸 훅 확인 |
-| `/permissions` | OS 샌드박스 백엔드 및 학습된 명령 접두사 규칙 확인 |
-| `/theme dark\|light\|ansi` | 런타임 컬러 테마 전환 |
+| `/permissions [allow\|ask\|deny\|remove\|reset]` | OS 샌드박스 및 `permissions.yaml` 규칙 조회·편집 (`--local` 저장소별 적용) |
+| `/theme dark\|light\|ansi` | 런타임 컬러 테마 전환 (에이전트 스트리밍 중에도 즉시 실행) |
 | `Ctrl+O` | 도구 실행 결과 접기/펼치기 |
-| `/mouse` | 마우스 휠 스크롤 캡처와 기본 드래그 복사 전환 |
 | `!<명령어>` | 로컬 셸 명령 인라인 실행 |
 
 ## 선택 설정 (`examples/`)

@@ -5,6 +5,7 @@ pub mod checkpoint;
 pub mod compaction;
 pub mod hooks;
 pub mod prompt;
+pub mod question;
 pub mod shadow_verify;
 pub mod skills;
 mod tool_exec;
@@ -18,5 +19,9 @@ pub use checkpoint::{CheckpointStack, TurnCheckpoint};
 pub use compaction::{compact_history, estimate_messages_tokens};
 pub use hooks::HookRunner;
 pub use prompt::build_system_prompt;
+pub use question::{
+    UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionRequest,
+    ask_user_tool_definition,
+};
 pub use shadow_verify::ShadowVerifier;
 pub use skills::{SkillIndex, SkillMeta};

@@ -143,6 +143,7 @@ fn build_bwrap_command(command: &str, cwd: &Path) -> Command {
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut cmd = Command::new("bwrap");
     cmd.args(["--die-with-parent", "--unshare-net"])
+        .args(["--setenv", "GIT_OPTIONAL_LOCKS", "0"])
         .args(["--ro-bind", "/", "/"])
         .args(["--dev", "/dev"])
         .args(["--proc", "/proc"])
@@ -151,8 +152,27 @@ fn build_bwrap_command(command: &str, cwd: &Path) -> Command {
         .arg(&canon_cwd)
         .arg(&canon_cwd);
 
-    // Protect workspace `.git` as read-only (Codex-style: `git status/diff/log` work,
-    // while `git commit/checkout/hooks` require explicit escalation).
+    // Allow writes to standard local developer tool caches (cargo/uv/npm/go) so builds & tests
+    // never false-escalate on read-only cache locks, while keeping `$HOME` itself read-only.
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel_cache in [
+            ".cargo",
+            ".cache",
+            ".npm",
+            ".pnpm-store",
+            "go/pkg",
+            ".local/share/uv",
+            ".local/share/pnpm",
+        ] {
+            let p = home.join(rel_cache);
+            if p.is_dir() {
+                cmd.arg("--bind").arg(&p).arg(&p);
+            }
+        }
+    }
+
+    // Protect workspace `.git` as read-only (Codex-style: `git status/diff/log` work with
+    // `GIT_OPTIONAL_LOCKS=0`, while `git commit/checkout/hooks` require explicit escalation).
     let dot_git = canon_cwd.join(".git");
     if dot_git.exists() {
         cmd.arg("--ro-bind").arg(&dot_git).arg(&dot_git);
@@ -219,6 +239,7 @@ fn build_landlock_child_command(command: &str, cwd: &Path) -> Command {
 
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut cmd = plain_bash_command(command, &canon_cwd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     // Safety: applies Landlock only to the newly forked child right before execve.
     unsafe {
         cmd.pre_exec(move || {
@@ -276,6 +297,20 @@ fn build_seatbelt_command(command: &str, cwd: &Path) -> Command {
          (deny file-write* (subpath \"{git_s}\"))\n"
     );
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel_cache in [
+            ".cargo",
+            ".cache",
+            ".npm",
+            ".pnpm-store",
+            "go/pkg",
+            ".local/share/uv",
+            ".local/share/pnpm",
+        ] {
+            let p = home.join(rel_cache);
+            if p.is_dir() {
+                profile.push_str(&format!("(allow file-write* (subpath \"{}\"))\n", esc(&p)));
+            }
+        }
         for rel in [
             ".ssh",
             ".aws",
@@ -292,7 +327,8 @@ fn build_seatbelt_command(command: &str, cwd: &Path) -> Command {
         }
     }
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.args(["-p", &profile, "bash", "-c", command])
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-p", &profile, "bash", "-c", command])
         .current_dir(&canon_cwd);
     cmd
 }
@@ -420,6 +456,25 @@ mod tests {
         if backend == SandboxBackend::Bwrap {
             let env_read = run_lean_bash("cat .env", &opts, CancellationToken::new()).await;
             assert!(!env_read.output.contains("topsecret"));
+
+            // 4. Read-only `git status` works inside read-only `.git` thanks to GIT_OPTIONAL_LOCKS=0
+            let git_tmp = tempfile::tempdir().unwrap();
+            let init_ok = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(git_tmp.path())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if init_ok {
+                let gopts = BashOptions {
+                    cwd: git_tmp.path().to_path_buf(),
+                    timeout_sec: 15,
+                    sandbox: BashSandboxMode::WorkspaceWrite,
+                    ..Default::default()
+                };
+                let st = run_lean_bash("git status -sb", &gopts, CancellationToken::new()).await;
+                assert_eq!(st.exit_code, 0, "git status should pass: {}", st.output);
+            }
         }
     }
 }

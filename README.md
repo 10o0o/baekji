@@ -18,7 +18,7 @@ A good harness should feel like clean paper under good ink. It should boot insta
 
 - **Four tools, done right:** `read` (with duplicate-read guard and symbol outline), in-process `grep` (`ripgrep`), stateless `bash` (instant `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, Pass-Quiet test log slicing), and 4-pass fuzzy `apply_patch`.
 - **Direct native wires:** Talks straight to OpenAI Responses (WebSocket + SSE fallback + Codex Lark Grammar), OpenAI Chat Completions (`reasoning_content` preserved), and Anthropic Messages (prompt-cache breakpoints) — no heavy wrapper runtime in between.
-- **Built for real terminal work:** Smooth streaming Markdown with live column-aligned tables, inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), safe-by-default `auto-edit` approvals, `/undo` & `/rewind`, branching `.jsonl` sessions, opt-in zero-token shell hooks, and native terminal drag-to-copy enabled by default.
+- **Built for real terminal work:** Inline-viewport TUI with native terminal scrollback + drag-to-copy always active, smooth streaming Markdown with live column-aligned tables, structured `ask_user` interactive prompts (TUI-only), inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), OS-sandboxed `auto-edit` approvals, `/undo` & `/rewind`, branching `.jsonl` sessions, and opt-in zero-token shell hooks.
 - **Deliberately left out:** No sprawling plugin runtime, no 15k-token prompt tax, no Node.js or Python dependency, and no reading tokens from other tools' config directories.
 
 ## Benchmarks
@@ -148,10 +148,9 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 | `/fork` / `/tree` / `/resume` | Branch or resume `.jsonl` conversation trees |
 | `/review [--claude]` | Read-only diff review with the active model (or isolated `claude -p`) |
 | `/hooks` | Show active `pre_tool` and `post_edit` shell hooks |
-| `/permissions` | Show OS sandbox backend and learned permission rules |
-| `/theme dark\|light\|ansi` | Switch TUI color theme on the fly |
+| `/permissions [allow\|ask\|deny\|remove\|reset]` | Inspect or edit OS sandbox & `permissions.yaml` rules (`--local` for per-repo) |
+| `/theme dark\|light\|ansi` | Switch TUI color theme on the fly (works even while streaming) |
 | `Ctrl+O` | Collapse or expand tool outputs |
-| `/mouse` | Toggle wheel scroll capture vs native terminal text selection |
 | `!<command>` | Run a local shell command inline |
 
 ## Optional Configuration

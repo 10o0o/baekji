@@ -2,6 +2,7 @@ use crate::agent::AgentKernel;
 use crate::approval::{BashExecPlan, suggest_command_prefix};
 use crate::async_bash::RunOrDetachOutcome;
 use crate::checkpoint::extract_patch_target_paths;
+use crate::question::{UserQuestionRequest, format_answers_for_tool_result, parse_ask_user_args};
 use anyhow::{Context, Result};
 use baekji_protocol::{HarnessConfig, JsonStreamEvent, StreamDelta, ToolCall, ToolResultData};
 use baekji_tools::{
@@ -229,6 +230,7 @@ impl AgentKernel {
                             Err(e) => err_tool_result(tc, e.to_string()),
                         },
                         "apply_patch" => self.run_apply_patch_tool(tc, delta_tx, cancel).await,
+                        "ask_user" => self.run_ask_user_tool(tc, cancel).await,
                         "bash" => {
                             self.run_bash_tool(
                                 tc,
@@ -339,6 +341,44 @@ impl AgentKernel {
                 ok_tool_result(tc, text, Some(json!({ "touched": res.raw_touched })))
             }
             Err(e) => err_tool_result(tc, e.to_string()),
+        }
+    }
+
+    async fn run_ask_user_tool(
+        &mut self,
+        tc: &ToolCall,
+        cancel: CancellationToken,
+    ) -> ToolResultData {
+        let questions = match parse_ask_user_args(&tc.arguments) {
+            Ok(q) => q,
+            Err(e) => return err_tool_result(tc, e.to_string()),
+        };
+        let Some(tx) = &self.question_tx else {
+            return err_tool_result(
+                tc,
+                "`ask_user` is unavailable in non-interactive headless mode; make the best reasonable decision and state assumptions.".into(),
+            );
+        };
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(UserQuestionRequest {
+                questions,
+                respond: rtx,
+            })
+            .is_err()
+        {
+            return err_tool_result(tc, "Interactive question channel closed.".into());
+        }
+        let response = tokio::select! {
+            _ = cancel.cancelled() => None,
+            res = rrx => res.ok().flatten(),
+        };
+        match response {
+            Some(answers) => {
+                let text = format_answers_for_tool_result(&answers);
+                ok_tool_result(tc, text, Some(json!({ "answers": answers })))
+            }
+            None => err_tool_result(tc, "User cancelled the interactive question prompt.".into()),
         }
     }
 
