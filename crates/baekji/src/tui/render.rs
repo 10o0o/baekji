@@ -5,28 +5,74 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Renders a user prompt block with a subtle slate background and left accent bar
 /// so user turns stand out cleanly in long transcripts.
+/// Renders a user prompt as a visually distinct turn block:
+/// subtle hairline turn divider + thick accent bar + `❯` prompt + cool tinted surface
+/// (zero trailing right-padding spaces so terminal drag-to-copy stays spotless).
 pub fn format_user_message_lines(prompt_text: &str) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from("")];
-    for line in prompt_text.lines() {
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "────────────────────────────────────────────────────────────",
+            Style::default().fg(theme::border()),
+        )),
+    ];
+    for (idx, line) in prompt_text.lines().enumerate() {
+        let prompt_glyph = if idx == 0 { "❯ " } else { "  " };
         lines.push(Line::from(vec![
             Span::styled(
-                "▎ ",
+                "┃ ",
                 Style::default()
                     .fg(theme::accent())
-                    .bg(theme::sel_bg())
+                    .bg(theme::user_bg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                prompt_glyph,
+                Style::default()
+                    .fg(theme::accent())
+                    .bg(theme::user_bg())
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{line} "),
                 Style::default()
                     .fg(theme::text())
-                    .bg(theme::sel_bg())
+                    .bg(theme::user_bg())
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
     }
     lines.push(Line::from(""));
     lines
+}
+
+/// Aligns assistant response lines along a crisp 2-column visual axis with a subtle `✦ ` marker
+/// on the first non-empty line of each assistant reply block.
+pub fn indent_assistant_lines(lines: Vec<Line<'static>>, started: &mut bool) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|mut line| {
+            let is_blank = line.spans.iter().all(|s| s.content.trim().is_empty());
+            if is_blank {
+                return line;
+            }
+            if !*started {
+                *started = true;
+                line.spans.insert(
+                    0,
+                    Span::styled(
+                        "✦ ",
+                        Style::default()
+                            .fg(theme::accent())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                );
+            } else {
+                line.spans.insert(0, Span::raw("  "));
+            }
+            line
+        })
+        .collect()
 }
 
 /// Renders a muted 1-line turn footer summarizing elapsed time, steps, and tokens.
@@ -38,20 +84,24 @@ pub fn format_turn_summary_line(
     output: u64,
 ) -> Line<'static> {
     let total_in = input + cache_read;
+    let step_unit = if steps == 1 { "step" } else { "steps" };
     let cache_part = if total_in > 0 {
         let pct = (cache_read as f64 / total_in as f64) * 100.0;
-        format!(" · cache {pct:.0}%")
+        format!(" · {pct:.0}% cached")
     } else {
         String::new()
     };
-    Line::from(Span::styled(
-        format!(
-            "  ── {elapsed_sec:.1}s · {steps} step(s) · in {} · out {}{cache_part}",
-            format_compact_tok(total_in),
-            format_compact_tok(output),
+    Line::from(vec![
+        Span::styled("  ╰ ", Style::default().fg(theme::border())),
+        Span::styled(
+            format!(
+                "{elapsed_sec:.1}s · {steps} {step_unit} · {} in / {} out{cache_part}",
+                format_compact_tok(total_in),
+                format_compact_tok(output),
+            ),
+            Style::default().fg(theme::dim()),
         ),
-        Style::default().fg(theme::dim()),
-    ))
+    ])
 }
 
 fn format_compact_tok(n: u64) -> String {
@@ -591,7 +641,7 @@ pub fn format_tool_end_lines(
     } else if is_readonly {
         ("·", theme::dim())
     } else {
-        ("✓", theme::green())
+        ("●", theme::green())
     };
 
     let dur = format_duration(duration_ms);
@@ -610,7 +660,7 @@ pub fn format_tool_end_lines(
 
     let mut header_spans = vec![
         Span::styled(
-            format!("  {icon} "),
+            format!("{icon} "),
             Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("{name} "), name_style),
@@ -619,7 +669,7 @@ pub fn format_tool_end_lines(
         header_spans.push(Span::styled(format!("{arg_summary} "), arg_style));
     }
     header_spans.push(Span::styled(
-        format!("— {result_summary} ({dur})"),
+        format!("({result_summary} · {dur})"),
         Style::default().fg(if is_error { theme::red() } else { theme::dim() }),
     ));
 
@@ -631,7 +681,9 @@ pub fn format_tool_end_lines(
             .iter()
             .filter(|r| r.as_str() != "*** Begin Patch" && r.as_str() != "*** End Patch")
             .collect();
-        for raw in filtered.iter().take(max_diff) {
+        let shown_len = filtered.len().min(max_diff);
+        let has_more = filtered.len() > max_diff;
+        for (idx, raw) in filtered.iter().take(max_diff).enumerate() {
             let style = if raw.starts_with("*** ") {
                 Style::default()
                     .fg(theme::accent())
@@ -645,19 +697,27 @@ pub fn format_tool_end_lines(
             } else {
                 Style::default().fg(theme::dim())
             };
+            let rail = if !has_more && idx + 1 == shown_len {
+                "  ╰ "
+            } else {
+                "  │ "
+            };
             lines.push(Line::from(vec![
-                Span::styled("    │ ", Style::default().fg(theme::border())),
+                Span::styled(rail, Style::default().fg(theme::border())),
                 Span::styled((*raw).clone(), style),
             ]));
         }
-        if filtered.len() > max_diff {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "    … (+{} more patch lines · Ctrl+O expand)",
-                    filtered.len() - max_diff
+        if has_more {
+            lines.push(Line::from(vec![
+                Span::styled("  ╰ ", Style::default().fg(theme::border())),
+                Span::styled(
+                    format!(
+                        "+{} more patch lines · Ctrl+O expand",
+                        filtered.len() - max_diff
+                    ),
+                    Style::default().fg(theme::dim()),
                 ),
-                Style::default().fg(theme::dim()),
-            )));
+            ]));
         }
     } else if !preview.is_empty() {
         let limit = if expanded {
@@ -674,20 +734,27 @@ pub fn format_tool_end_lines(
         } else {
             theme::muted()
         };
-        for raw in preview.iter().take(limit) {
+        let shown_len = preview.len().min(limit);
+        let has_more = limit > 0 && preview.len() > limit;
+        for (idx, raw) in preview.iter().take(limit).enumerate() {
+            let rail = if !has_more && idx + 1 == shown_len {
+                "  ╰ "
+            } else {
+                "  │ "
+            };
             lines.push(Line::from(vec![
-                Span::styled("    │ ", Style::default().fg(theme::border())),
+                Span::styled(rail, Style::default().fg(theme::border())),
                 Span::styled(raw.clone(), Style::default().fg(preview_color)),
             ]));
         }
-        if limit > 0 && preview.len() > limit {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "    … (+{} more lines · Ctrl+O expand)",
-                    preview.len() - limit
+        if has_more {
+            lines.push(Line::from(vec![
+                Span::styled("  ╰ ", Style::default().fg(theme::border())),
+                Span::styled(
+                    format!("+{} more lines · Ctrl+O expand", preview.len() - limit),
+                    Style::default().fg(theme::dim()),
                 ),
-                Style::default().fg(theme::dim()),
-            )));
+            ]));
         }
     }
 

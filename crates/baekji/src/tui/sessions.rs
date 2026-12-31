@@ -1,4 +1,6 @@
-use crate::tui::render::{MarkdownStreamRenderer, format_user_message_lines};
+use crate::tui::render::{
+    MarkdownStreamRenderer, format_user_message_lines, indent_assistant_lines,
+};
 use baekji_protocol::{Message, Role, SessionEntry, SessionEntryKind};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -197,8 +199,9 @@ pub fn render_restored_messages(messages: &[Message]) -> Vec<Line<'static>> {
             }
             Role::Assistant => {
                 md.reset();
-                out.extend(md.push_delta(&text));
-                out.extend(md.flush());
+                let mut started = false;
+                out.extend(indent_assistant_lines(md.push_delta(&text), &mut started));
+                out.extend(indent_assistant_lines(md.flush(), &mut started));
             }
             _ => {}
         }

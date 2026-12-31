@@ -34,7 +34,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use render::{
     MarkdownStreamRenderer, format_thinking_lines, format_tool_end_lines, format_turn_summary_line,
-    format_user_message_lines,
+    format_user_message_lines, indent_assistant_lines,
 };
 use sessions::{history_file_path, render_restored_messages};
 use std::collections::{HashMap, VecDeque};
@@ -1033,8 +1033,9 @@ async fn run_agent_turn(
 
     let mut md = MarkdownStreamRenderer::default();
     if let Ok(sz) = terminal.size() {
-        md.set_max_width(sz.width.saturating_sub(6) as usize);
+        md.set_max_width(sz.width.saturating_sub(8) as usize);
     }
+    let mut assistant_started = false;
     let mut active_tools: HashMap<String, (String, String)> = HashMap::new();
     let mut pending_approval: Option<ApprovalRequest> = None;
     let mut pending_question: Option<ActiveQuestionPrompt> = None;
@@ -1111,13 +1112,13 @@ async fn run_agent_turn(
                     spinner_tick = spinner_tick.wrapping_add(1);
                 }
                 Some(qreq) = qrx.recv(), if pending_question.is_none() => {
-                    transcript.push_lines(md.flush());
+                    transcript.push_lines(indent_assistant_lines(md.flush(), &mut assistant_started));
                     live_headline = "Waiting for your answer...".into();
                     busy_popup = None;
                     pending_question = Some(ActiveQuestionPrompt::new(qreq));
                 }
                 Some(req) = arx.recv(), if pending_approval.is_none() => {
-                    transcript.push_lines(md.flush());
+                    transcript.push_lines(indent_assistant_lines(md.flush(), &mut assistant_started));
                     live_headline = format!("Awaiting approval for {}...", req.tool_name);
                     busy_popup = None;
                     pending_approval = Some(req);
@@ -1133,7 +1134,7 @@ async fn run_agent_turn(
                             }
                             live_headline = "Streaming response...".into();
                             let committed = md.push_delta(&t);
-                            transcript.push_lines(committed);
+                            transcript.push_lines(indent_assistant_lines(committed, &mut assistant_started));
                         }
                         StreamDelta::ThinkingDelta(t) => {
                             thinking_chars += t.chars().count();
@@ -1150,7 +1151,8 @@ async fn run_agent_turn(
                             }
                         }
                         StreamDelta::ToolExecStart { id, name, summary, .. } => {
-                            transcript.push_lines(md.flush());
+                            transcript.push_lines(indent_assistant_lines(md.flush(), &mut assistant_started));
+                            assistant_started = false;
                             live_headline = format!("Running {name}: {summary}");
                             active_tools.insert(id, (name, summary));
                         }
@@ -1446,7 +1448,7 @@ async fn run_agent_turn(
                             }
                         }
                         Event::Resize(w, _) => {
-                            md.set_max_width(w.saturating_sub(6) as usize);
+                            md.set_max_width(w.saturating_sub(8) as usize);
                         }
                         _ => {}
                     }
@@ -1460,7 +1462,7 @@ async fn run_agent_turn(
     if !thinking_buf.is_empty() && *show_trace {
         transcript.push_lines(format_thinking_lines(&thinking_buf));
     }
-    transcript.push_lines(md.flush());
+    transcript.push_lines(indent_assistant_lines(md.flush(), &mut assistant_started));
     md.reset();
 
     let elapsed = started.elapsed().as_secs_f64();
@@ -1609,7 +1611,10 @@ fn push_welcome_card(
         make_row(
             "Commands",
             vec![Span::styled(
-                truncate_to_width("/connect · /model · /mode · /undo · /review · @file", 55),
+                truncate_to_width(
+                    "/connect · /model · /permissions · /undo · /review · @file",
+                    55,
+                ),
                 text_st,
             )],
         ),

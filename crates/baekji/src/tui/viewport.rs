@@ -145,6 +145,14 @@ pub mod theme {
             ThemeMode::Ansi => Color::DarkGray,
         }
     }
+
+    pub fn user_bg() -> Color {
+        match mode() {
+            ThemeMode::Dark => Color::Rgb(23, 37, 58), // Cool Slate-Sky tint
+            ThemeMode::Light => Color::Rgb(224, 242, 254), // Sky 100
+            ThemeMode::Ansi => Color::DarkGray,
+        }
+    }
 }
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -929,12 +937,6 @@ fn render_footer_bar(
     warn: bool,
 ) {
     let total_w = area.width as usize;
-    let left_color = if busy || warn {
-        theme::amber()
-    } else {
-        theme::muted()
-    };
-
     let right_w = right.width();
     let show_right = !right.is_empty() && total_w > right_w + 14;
     let max_left = if show_right {
@@ -944,10 +946,44 @@ fn render_footer_bar(
     };
     let left_fit = truncate_to_width(left.trim(), max_left);
 
-    let mut spans = vec![Span::styled(
-        left_fit.clone(),
-        Style::default().fg(left_color),
-    )];
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (idx, seg) in left_fit.split(" · ").enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(theme::border())));
+        }
+        let trimmed = seg.trim();
+        let style = if idx == 0 {
+            if busy || warn {
+                Style::default()
+                    .fg(theme::amber())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::text())
+            }
+        } else if let Some(mode_name) = trimmed.strip_prefix("mode:") {
+            let color = match mode_name {
+                "auto-edit" => theme::green(),
+                "suggest" => theme::accent(),
+                "full-auto" => theme::amber(),
+                _ => theme::muted(),
+            };
+            Style::default().fg(color).add_modifier(Modifier::BOLD)
+        } else if trimmed.starts_with("ctx ") {
+            if warn {
+                Style::default()
+                    .fg(theme::amber())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::muted())
+            }
+        } else if trimmed.starts_with("undo:") {
+            Style::default().fg(theme::purple())
+        } else {
+            Style::default().fg(theme::dim())
+        };
+        spans.push(Span::styled(seg.to_string(), style));
+    }
+
     if show_right {
         let pad = total_w.saturating_sub(left_fit.width() + right_w);
         spans.push(Span::raw(" ".repeat(pad)));
