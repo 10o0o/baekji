@@ -554,7 +554,10 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     transcript: &mut Transcript,
     state: &ScreenState<'_>,
-) -> Result<()> {
+) -> Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
     let _ = crossterm::execute!(io::stdout(), BeginSynchronizedUpdate);
     let res = terminal.draw(|frame| {
         let area = frame.area();

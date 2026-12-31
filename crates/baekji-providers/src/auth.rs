@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use baekji_protocol::OAuthConfig;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -268,14 +268,14 @@ impl OpenAiPkceClient {
     /// Generates PKCE verifier/challenge and official OpenAI authorization URL.
     pub fn build_authorize_url(&self) -> (String, String, String) {
         let mut verifier_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut verifier_bytes);
+        rand::rng().fill_bytes(&mut verifier_bytes);
         let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
 
         let digest = Sha256::digest(verifier.as_bytes());
         let challenge = URL_SAFE_NO_PAD.encode(digest);
 
         let mut state_bytes = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut state_bytes);
+        rand::rng().fill_bytes(&mut state_bytes);
         let state = hex_encode(&state_bytes);
 
         let mut url = Url::parse(&format!(
