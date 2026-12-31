@@ -16,46 +16,50 @@
 
 ### 1. Install
 
+**Shell Installer (macOS & Linux — zero dependencies, SHA-256 verified)**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/10o0o/baekji/main/install.sh | sh
+```
+
 **Homebrew (macOS & Linux)**
 
 ```bash
 brew install 10o0o/tap/baekji
 ```
 
-**Cargo (`crates.io`)**
+**Cargo (`crates.io` / `cargo-binstall`)**
 
 ```bash
-cargo install baekji
-```
-
-**Prebuilt Binaries ([GitHub Releases](https://github.com/10o0o/baekji/releases/latest))**
-
-Ready-to-run tarballs with `.sha256` checksums are published for `macos-arm64`, `macos-x86_64`, `linux-x86_64`, and static `linux-x86_64-musl`:
-
-```bash
-# Example: Linux x86_64 static musl binary
-curl -fsSL https://github.com/10o0o/baekji/releases/latest/download/baekji-linux-x86_64-musl.tar.gz \
-  | tar -xz -C ~/.local/bin baekji
+cargo install baekji          # build from crates.io
+cargo binstall baekji         # or fetch prebuilt binary directly
 ```
 
 <details>
-<summary>Build from source or add the optional 3-letter bkj shortcut</summary>
+<summary>Prebuilt archives, build from source, or add the optional 3-letter bkj shortcut</summary>
+
+Prebuilt tarballs with `.sha256` checksums (`macos-arm64`, `macos-x86_64`, `linux-x86_64`, static `linux-x86_64-musl`) are also published on [GitHub Releases](https://github.com/10o0o/baekji/releases/latest).
+
+Install with the optional `bkj` shortcut via `install.sh`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/10o0o/baekji/main/install.sh | BAEKJI_ALIAS_BKJ=1 sh
+```
+
+Or add an alias / symlink manually:
+
+```bash
+alias bkj='baekji'
+# or: ln -sfn "$(command -v baekji)" ~/.local/bin/bkj
+```
+
+Build from source:
 
 ```bash
 git clone https://github.com/10o0o/baekji.git
 cd baekji
 cargo build --release --bin baekji
 ln -sfn "$PWD/target/release/baekji" ~/.local/bin/baekji
-```
-
-Optional 3-letter shortcut (`bkj`):
-
-```bash
-# Shell alias (works with Homebrew / Cargo / binary installs)
-alias bkj='baekji'
-
-# Or symlink directly
-ln -sfn "$(command -v baekji)" ~/.local/bin/bkj
 ```
 
 </details>

@@ -16,46 +16,50 @@
 
 ### 1. 설치
 
+**1줄 셸 설치 (macOS & Linux — 의존성 없음 · SHA-256 검증)**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/10o0o/baekji/main/install.sh | sh
+```
+
 **Homebrew (macOS & Linux)**
 
 ```bash
 brew install 10o0o/tap/baekji
 ```
 
-**Cargo (`crates.io`)**
+**Cargo (`crates.io` / `cargo-binstall`)**
 
 ```bash
-cargo install baekji
-```
-
-**프리빌드 바이너리 ([GitHub Releases](https://github.com/10o0o/baekji/releases/latest))**
-
-`macos-arm64`, `macos-x86_64`, `linux-x86_64`, 정적 `linux-x86_64-musl` 아카이브와 `.sha256` 체크섬을 함께 배포합니다.
-
-```bash
-# 예시: Linux x86_64 정적 musl 바이너리 바로 설치
-curl -fsSL https://github.com/10o0o/baekji/releases/latest/download/baekji-linux-x86_64-musl.tar.gz \
-  | tar -xz -C ~/.local/bin baekji
+cargo install baekji          # crates.io 소스 빌드 설치
+cargo binstall baekji         # 또는 프리빌드 바이너리 바로 받기
 ```
 
 <details>
-<summary>소스에서 직접 빌드하거나 3글자 단축 명령어(bkj) 추가하기</summary>
+<summary>직접 다운로드, 소스 빌드, 또는 3글자 단축 명령어(bkj) 추가하기</summary>
+
+`macos-arm64`, `macos-x86_64`, `linux-x86_64`, 정적 `linux-x86_64-musl` 아카이브와 `.sha256` 체크섬은 [GitHub Releases](https://github.com/10o0o/baekji/releases/latest)에서도 직접 받을 수 있습니다.
+
+`install.sh`로 `bkj` 단축 심볼릭 링크까지 함께 설치하려면:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/10o0o/baekji/main/install.sh | BAEKJI_ALIAS_BKJ=1 sh
+```
+
+또는 셸 alias / 심볼릭 링크 수동 등록:
+
+```bash
+alias bkj='baekji'
+# 또는: ln -sfn "$(command -v baekji)" ~/.local/bin/bkj
+```
+
+소스에서 직접 빌드:
 
 ```bash
 git clone https://github.com/10o0o/baekji.git
 cd baekji
 cargo build --release --bin baekji
 ln -sfn "$PWD/target/release/baekji" ~/.local/bin/baekji
-```
-
-선택 사항 — 3글자 단축 `bkj` 연결:
-
-```bash
-# 셸 alias (Homebrew / Cargo / 바이너리 설치 모두 호환)
-alias bkj='baekji'
-
-# 또는 심볼릭 링크 직접 연결
-ln -sfn "$(command -v baekji)" ~/.local/bin/bkj
 ```
 
 </details>
