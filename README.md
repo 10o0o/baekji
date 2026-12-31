@@ -98,7 +98,7 @@ Most coding agents keep adding layers: longer system prompts, dozens of overlapp
 
 ## Benchmarks
 
-Every number below was measured on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms. Network access to GitHub, HuggingFace, and benchmark hosts was blocked during runs, and every task used deterministic test oracles. Live cross-checks against official Harbor 0.32.0 passed 3/3 with 100% parity on the static `musl` binary. Full run logs, excluded experiments, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,694 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
+External container benchmarks run through stock official Harbor 0.32.0 (`harbor run`) with official `task.toml` timeouts and resource limits; repository and behavioral micro suites run on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms with benchmark/GitHub hosts blocked and deterministic test oracles. Full run logs, excluded feature ablations, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,874 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ### 1. Footprint and 1-Turn Prompt Overhead (4 Harnesses)
 
@@ -115,9 +115,23 @@ Measured under identical cleanroom conditions: 15-run `--version` median, `/usr/
 
 ### 2. Head-to-Head vs. First-Party Official Harnesses
 
-Each model is benchmarked directly against its own vendor's first-party CLI harness: Codex CLI for GPT-6.2 Sol, and `@deepseek-ai/dsh` for DeepSeek V4.1 Flash.
+Each model is benchmarked directly against its own vendor's first-party CLI harness: Codex CLI for GPT-6.2 Sol and GPT-6.3 Astra, and `@deepseek-ai/dsh` for DeepSeek V4.1 Flash.
 
 ![Cost vs Solve-Rate Pareto Frontier](https://raw.githubusercontent.com/10o0o/baekji/main/docs/assets/pareto-efficiency.svg)
+
+#### DeepSeek V4.1 Flash (high reasoning): baekji vs. Official `@deepseek-ai/dsh` 0.4.0-rc.2
+
+| Suite (Tier) | Scope | baekji Pass | Official dsh Pass | McNemar p | Agent Exec Delta | Peak Context Delta | Cost Delta |
+| :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: |
+| **Terminal-Bench 2.1 Verified Full-89** (Primary, Harbor 0.32.0) | Unfiltered 89/89 (178 runs, `baekji` 0.0.6 `musl`) | **72/89 (80.9%)** | 70/89 (78.7%) | 0.791 | **-16.8%** | **-31.3%** | **-32.6%** |
+| **Senior SWE-bench Full-25** (Repository Verified) | Unfiltered 25/25 (50 runs, `baekji` 0.0.4) | **11/25 (44.0%)** | 9/25 (36.0%) | 0.625 | +11.3% | **-15.0%** | **-40.6%** |
+| **Verified Core Total (114 tasks)** | **228 runs (100% provider-matched, 0 HTTP 429)** | **83/114 (72.8%)** | **79/114 (69.3%)** | **0.481** | **-8.2%** | **-24.0%** | **-37.0%** |
+| SWE-bench-Live Core-12 (Supplementary Post-Cutoff Check) | Automated / unverified PRs 12/12 (24 runs, `baekji` 0.0.4) | 6/12 (50.0%) | 5/12 (41.7%) | 1.000 | +15.9% | -11.8% | -53.6%* |
+| **Pooled All-Suite Total (126 tasks)** | **252 runs (0 HTTP 429)** | **89/126 (70.6%)** | **84/126 (66.7%)** | **0.359** | **-7.4%** | **-23.2%** | **-38.3%** |
+| L1 Repeated Reliability (k=3) | 6 scenarios x 3 (36 runs) | **18/18 (100%)** | 13/18 (5 HTTP 429 aborts) | - | - | **-59.1%** | - |
+| L3 3-Turn Evolving Session | 3 turns (6 runs) | 3/3 (100%) | 3/3 (100%) | - | **-31.3%** | **-35.5%** | **-37.0%** |
+
+*\*Terminal-Bench 2.1 Verified Full-89 ran interleaved on 100% OpenCode Go with stock Harbor 0.32.0, official `task.toml` timeouts, and symmetric `max_tokens=65536`. Batch 1 (10 tasks) measured cold container setup (`dsh` npm install 1,890.3s vs `baekji` static binary upload 2.3s); Batches 2–9 (79 tasks) mounted a read-only frozen Node 24 + `dsh` bundle via stock Harbor `--mounts` (0% container PATH pollution, setup 20.4s vs 20.1s). Pure `agent_execution` time excludes setup. On SWE-bench-Live Core-12 (retained as an unverified automated post-cutoff check), 4 tasks fell back from Vercel to OpenCode Go after a transient transport error.*
 
 #### GPT-6.2 Sol and GPT-6.3 Astra: baekji vs. Stock Codex CLI 0.180.0
 
@@ -134,26 +148,13 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 
 *\*`codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total. GPT-6.3 Astra rows include strictly symmetric wire-effort runs only.*
 
-#### DeepSeek V4.1 Flash (high reasoning): baekji 0.0.4 vs. Official `@deepseek-ai/dsh` 0.4.0-rc.2
-
-| Suite | Scope | baekji 0.0.4 Pass | Official dsh Pass | McNemar p | Wall-Clock Delta | Peak Context Delta | Cost Delta |
-| :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: |
-| Senior SWE-bench Full-25 | Unfiltered 25/25 (50 runs) | **11/25 (44.0%)** | 9/25 (36.0%) | 0.625 | +13.8% | **-14.8%** | **-39.7%** |
-| SWE-bench-Live Core-12 | Post-cutoff PRs 12/12 (24 runs) | **6/12 (50.0%)** | 5/12 (41.7%) | 1.000 | +15.9% | **-11.8%** | **-53.6%*** |
-| Terminal-Bench 2.0 Prefix-40 | Unfiltered 40/88 (80 runs, 600s cap) | 27/40 (67.5%) | **29/40 (72.5%)** | 0.727 | +36.0% | **-13.6%** | **-28.3%** |
-| **Combined Unfiltered Full-Split** | **77 tasks (154 sealed runs)** | **44/77 (57.1%)** | **43/77 (55.8%)** | **1.000** | +22.6% | **-14.2%** | **-38.1%** |
-| L1 Repeated Reliability (k=3) | 6 scenarios x 3 (36 runs) | **18/18 (100%)** | 13/18 (5 HTTP 429 aborts) | - | - | **-59.1%** | - |
-| L3 3-Turn Evolving Session | 3 turns (6 runs) | 3/3 (100%) | 3/3 (100%) | - | **-31.3%** | **-35.5%** | **-37.0%** |
-
-*\*Provider routing matched 73/77 tasks (100% on Senior SWE-bench and Terminal-Bench 2.0; -36.3% cost across those 65 strictly matched tasks). Four SWE-bench-Live tasks fell back from Vercel to OpenCode Go after a transient transport error.*
-
 ### Trade-Offs and Limitations
 
-Across the 77 unfiltered public tasks, a single frozen `baekji` 0.0.4 binary matches DeepSeek's 824-package official harness within statistical noise (44/77 vs 43/77, pooled McNemar p = 1.000). At the same time, it cuts average peak context by 14.2% (capped near 240k tokens via `auto_compact_cap_tokens`) and total cost by 38.1% (-36.3% on the 65 strictly provider-matched tasks).
+Across the 114 human-verified public tasks (Terminal-Bench 2.1 Verified Full-89 plus Senior SWE-bench Full-25, 228 runs, 100% provider-matched, 0 HTTP 429), `baekji` matches DeepSeek's 824-package first-party harness within statistical variance (83/114 vs 79/114, McNemar p = 0.481) while reducing execution time by 8.2% (-16.8% on Harbor TB-2.1 Full-89), average peak context by 24.0% (-31.3% on TB-2.1 Full-89), and total cost by 37.0% ($3.57 vs $5.67).
 
-The main trade-off is wall-clock time (+22.6% pooled). Allowing deeper monorepo runs up to `--max-steps 200` lifted Senior SWE-bench from 8/25 to 11/25 at +13.8% runtime. On Terminal-Bench 2.0 (27/40 vs 29/40), raw trace audits show three external or scope factors rather than harness regressions: daytime Vercel AI Gateway decoding throughput dropped by half compared with nighttime runs (140.1 to 70.4 tok/s overall; 134.5 to 69.4 tok/s on Terminal-Bench 2.0), pushing Vercel-lane tasks with under 80s of tool time past 600s due to over 500s of LLM streaming wait; `gcode-to-text` favored `dsh`'s built-in `read_image` vision tool (107.3s) over `baekji` 0.0.4's text-only `read` (586.3s ASCII reasoning); and `compile-compcert` spent 465.7s waiting on container `apt-get` mirrors. We seal the unedited single-binary result as-is without partial reruns. v0.0.5 extends `read` with multimodal image inspection (verified separately in [exp35](https://github.com/10o0o/agent-harness-lab/blob/main/bench/results/exp35-multimodal-read-ablation/summary.md) without altering the sealed 0.0.4 table). In the k=3 reliability suite, all five `dsh` failures were HTTP 429 rate-limit early aborts (4 at step 1, 1 at step 3), whereas `baekji` recovered 18/18 with built-in exponential backoff.
+Trade-offs remain transparent. First, pass-rate differences of 2 to 4 tasks at n = 89–126 are within sampling noise (p = 0.36–0.79), so the reproducible advantage is efficiency and footprint rather than claimed accuracy superiority. Second, on Senior SWE-bench Full-25, allowing up to `--max-steps 200` lifted passes from 8/25 to 11/25 at +11.3% execution time (15,305.7s vs 13,745.8s). Third, on Terminal-Bench 2.1 Full-89, both arms still hit official `task.toml` timeouts on 4 long-horizon tasks (`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`), and `dsh` won 6 exclusive tasks including `gcode-to-text` (single-shot failure even with `baekji` 0.0.6 multimodal `read`) while `baekji` won 8 exclusive tasks (`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`). On GPT-6.2 Sol 3-turn and extreme tasks, Codex CLI's native `unified_exec` overlap finished 17%–27% faster while `baekji` cut cost by 11%–33% and peak context by 36%–52%.
 
-These results align with UC Berkeley's [HarnessTax paper](https://arxiv.org/abs/2612.05657): heavy prompt layers, tool bloat, and multi-agent coordination often add 2–5x fixed overhead without reliably lifting solve rates. Full run logs, excluded feature ablations (background auto-verify, sub-15s async detach, automatic `/plan`, local code-execution mode), and third-party Harbor reproduction scripts are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
+These results align with UC Berkeley's [HarnessTax paper](https://arxiv.org/abs/2612.05657): heavy prompt layers, tool bloat, and multi-agent coordination often add 2–5x fixed overhead without reliably lifting solve rates. Full run logs, excluded feature ablations (background auto-verify, sub-15s async detach, automatic `/plan`, local code-execution mode, automatic 3-tier model escalation), and official Harbor reproduction scripts are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ## Connecting Providers
 
