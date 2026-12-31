@@ -74,6 +74,12 @@
 
 ## 빠른 시작
 
+### Homebrew로 설치 (macOS & Linux)
+
+```bash
+brew install 10o0o/tap/baekji
+```
+
 ### 소스 빌드
 
 ```bash

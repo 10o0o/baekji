@@ -74,6 +74,12 @@ These empirical findings align with UC Berkeley's *HarnessTax* (`arXiv:2612.0565
 
 ## Quick Start
 
+### Install via Homebrew (macOS & Linux)
+
+```bash
+brew install 10o0o/tap/baekji
+```
+
 ### Build from source
 
 ```bash
