@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/10o0o/baekji"
@@ -48,10 +48,10 @@ url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 xxhash-rust = { version = "0.8", features = ["xxh32"] }
 
-baekji-protocol = { path = "crates/baekji-protocol", version = "0.0.1" }
-baekji-providers = { path = "crates/baekji-providers", version = "0.0.1" }
-baekji-tools = { path = "crates/baekji-tools", version = "0.0.1" }
-baekji-core = { path = "crates/baekji-core", version = "0.0.1" }
+baekji-protocol = { path = "crates/baekji-protocol", version = "0.0.2" }
+baekji-providers = { path = "crates/baekji-providers", version = "0.0.2" }
+baekji-tools = { path = "crates/baekji-tools", version = "0.0.2" }
+baekji-core = { path = "crates/baekji-core", version = "0.0.2" }
 
 [profile.release]
 lto = "thin"

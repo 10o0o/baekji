@@ -1,5 +1,6 @@
 use crate::bash::BashResult;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Stdio;
 use std::sync::OnceLock;
 use tokio::process::Command;

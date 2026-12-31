@@ -179,7 +179,7 @@ impl ModelCatalog {
     ) -> Result<(Self, usize)> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
-            .user_agent("baekji/0.0.1")
+            .user_agent(concat!("baekji/", env!("CARGO_PKG_VERSION")))
             .build()?;
 
         let mut remote_models = Vec::new();

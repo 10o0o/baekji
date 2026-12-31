@@ -2,7 +2,9 @@ use crate::guard::{check_destructive_command, is_test_or_verify_command};
 use crate::sandbox::{BashSandboxMode, build_bash_command};
 use crate::slicer::slice_command_output;
 use baekji_protocol::OutputSlicerConfig;
+#[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(any(target_os = "linux", test))]
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -365,7 +367,14 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let alive = std::path::Path::new(&format!("/proc/{daemon_pid}")).exists();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &daemon_pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
         send_signal(daemon_pid, "-KILL");
         assert!(
             alive,

@@ -25,7 +25,7 @@ jobs:
           - os: macos-14
             target: aarch64-apple-darwin
             asset: baekji-macos-arm64.tar.gz
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
             asset: baekji-macos-x86_64.tar.gz
     steps:
@@ -38,6 +38,9 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }} --bin baekji
       - name: Package archive
         run: |
