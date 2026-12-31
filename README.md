@@ -108,10 +108,10 @@ Measured under identical cleanroom conditions: 15-run `--version` median, `/usr/
 
 | Harness | Runtime Stack | Cold Start (Median / p95) | Cold Peak RSS | Install Size (Binary) | External Runtimes / npm | 1-Turn Prompt Overhead (DeepSeek / GPT-6.2) |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: |
-| **baekji** (0.0.1) | Native Rust (ELF) | **2.1 ms** / 4.6 ms | **6.9 MB** | **10.9 MB** (10.9 MB) | 0 / 0 | **1,202** / **985** tok (1.00x) |
-| opencode (v2.6.7) | Bundled Bun/JS ELF | 48.9 ms / 66.5 ms | 84.5 MB | 258.7 MB (258.7 MB) | 0 / 0 | 5,459 tok (4.54x) / - |
-| codex-cli (0.180.0) | Node launcher + Rust/musl | 75.9 ms / 92.5 ms | 59.1 MB | 416.2 MB (302.7 MB) | 1 (Node) / 1 | - / 12,067 tok (12.25x) |
-| dsh (0.4.0-rc.2) | Node.js + npm tree | 117.9 ms / 135.2 ms | 77.5 MB | 738.8 MB (0.0 MB) | 1 (Node) / 824 | 5,063 tok (4.21x) / - |
+| **baekji** (0.0.5) | Native Rust (ELF) | **1.9 ms** / 2.3 ms | **5.3 MB** | **9.3 MB** (9.3 MB) | 0 / 0 | **1,345** / **1,101** tok (1.00x) |
+| opencode (v2.6.7) | Bundled Bun/JS ELF | 48.0 ms / 49.9 ms | 84.4 MB | 258.7 MB (258.7 MB) | 0 / 0 | 5,459 tok (4.06x) / - |
+| codex-cli (0.180.0) | Node launcher + Rust/musl | 77.9 ms / 81.3 ms | 59.1 MB | 416.2 MB (302.7 MB) | 1 (Node) / 1 | - / 12,067 tok (10.96x) |
+| dsh (0.4.0-rc.2) | Node.js + npm tree | 115.8 ms / 117.9 ms | 77.5 MB | 738.8 MB (0.0 MB) | 1 (Node) / 824 | 5,067 tok (3.77x) / - |
 
 ### 2. Head-to-Head vs. First-Party Official Harnesses
 

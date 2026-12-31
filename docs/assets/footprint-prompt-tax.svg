@@ -20,63 +20,63 @@
   <text x="42" y="100" class="panel-title">Cold Startup (--version median)</text>
   <text x="42" y="134" class="label">baekji</text>
   <rect x="110" y="120" width="4.0" height="20" rx="4" fill="#2563eb" opacity="0.92"/>
-  <text x="120.0" y="134" class="val">2.1 ms</text>
+  <text x="120.0" y="134" class="val">1.9 ms</text>
   <text x="42" y="167" class="label">opencode</text>
   <rect x="110" y="153" width="52.3" height="20" rx="4" fill="#64748b" opacity="0.92"/>
-  <text x="168.3" y="167" class="val">48.9 ms (23.0x)</text>
+  <text x="168.3" y="167" class="val">48.0 ms (25.4x)</text>
   <text x="42" y="200" class="label">codex-cli</text>
-  <rect x="110" y="186" width="81.1" height="20" rx="4" fill="#0f766e" opacity="0.92"/>
-  <text x="197.1" y="200" class="val">75.9 ms (35.6x)</text>
+  <rect x="110" y="186" width="84.7" height="20" rx="4" fill="#0f766e" opacity="0.92"/>
+  <text x="200.7" y="200" class="val">77.9 ms (41.2x)</text>
   <text x="42" y="233" class="label">dsh</text>
   <rect x="110" y="219" width="126.0" height="20" rx="4" fill="#7c3aed" opacity="0.92"/>
-  <text x="242.0" y="233" class="val">117.9 ms (55.4x)</text>
+  <text x="242.0" y="233" class="val">115.8 ms (61.3x)</text>
   <rect x="342" y="76" width="294" height="186" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
   <text x="356" y="100" class="panel-title">Cold Peak Memory (RSS)</text>
   <text x="356" y="134" class="label">baekji</text>
-  <rect x="424" y="120" width="10.3" height="20" rx="4" fill="#2563eb" opacity="0.92"/>
-  <text x="440.3" y="134" class="val">6.9 MB</text>
+  <rect x="424" y="120" width="7.9" height="20" rx="4" fill="#2563eb" opacity="0.92"/>
+  <text x="437.9" y="134" class="val">5.3 MB</text>
   <text x="356" y="167" class="label">opencode</text>
   <rect x="424" y="153" width="126.0" height="20" rx="4" fill="#64748b" opacity="0.92"/>
-  <text x="556.0" y="167" class="val">84.5 MB (12.3x)</text>
+  <text x="556.0" y="167" class="val">84.4 MB (15.9x)</text>
   <text x="356" y="200" class="label">codex-cli</text>
-  <rect x="424" y="186" width="88.2" height="20" rx="4" fill="#0f766e" opacity="0.92"/>
-  <text x="518.2" y="200" class="val">59.1 MB (8.6x)</text>
+  <rect x="424" y="186" width="88.3" height="20" rx="4" fill="#0f766e" opacity="0.92"/>
+  <text x="518.3" y="200" class="val">59.1 MB (11.1x)</text>
   <text x="356" y="233" class="label">dsh</text>
-  <rect x="424" y="219" width="115.6" height="20" rx="4" fill="#7c3aed" opacity="0.92"/>
-  <text x="545.6" y="233" class="val">77.5 MB (11.2x)</text>
+  <rect x="424" y="219" width="115.8" height="20" rx="4" fill="#7c3aed" opacity="0.92"/>
+  <text x="545.8" y="233" class="val">77.5 MB (14.6x)</text>
   <rect x="656" y="76" width="296" height="186" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
   <text x="670" y="100" class="panel-title">Install Footprint (Disk)</text>
   <text x="670" y="134" class="label">baekji</text>
   <rect x="738" y="120" width="4.0" height="20" rx="4" fill="#2563eb" opacity="0.92"/>
-  <text x="748.0" y="134" class="val">10.9 MB</text>
+  <text x="748.0" y="134" class="val">9.3 MB</text>
   <text x="670" y="167" class="label">opencode</text>
   <rect x="738" y="153" width="44.8" height="20" rx="4" fill="#64748b" opacity="0.92"/>
-  <text x="788.8" y="167" class="val">258.7 MB (23.6x)</text>
+  <text x="788.8" y="167" class="val">258.7 MB (27.7x)</text>
   <text x="670" y="200" class="label">codex-cli</text>
   <rect x="738" y="186" width="72.1" height="20" rx="4" fill="#0f766e" opacity="0.92"/>
-  <text x="816.1" y="200" class="val">416.2 MB (38.0x)</text>
+  <text x="816.1" y="200" class="val">416.2 MB (44.6x)</text>
   <text x="670" y="233" class="label">dsh</text>
   <rect x="738" y="219" width="128.0" height="20" rx="4" fill="#7c3aed" opacity="0.92"/>
-  <text x="872.0" y="233" class="val">738.8 MB (67.5x)</text>
+  <text x="872.0" y="233" class="val">738.8 MB (79.2x)</text>
   <rect x="28" y="282" width="924" height="210" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
   <text x="44" y="307" class="panel-title">Minimal 1-Turn Input Tokens: System Prompt + Tool Schema Overhead ("Reply with ONLY OK")</text>
   <text x="44" y="325" class="muted">Apples-to-apples per tokenizer in an empty cleanroom Git repo; lower means more context budget left for user code.</text>
   <text x="46" y="350" class="label">DeepSeek V4.1 Flash Tokenizer (3 Harnesses)</text>
   <text x="46" y="382" class="label">baekji</text>
-  <rect x="132" y="366" width="51.5" height="22" rx="4" fill="#2563eb" opacity="0.92"/>
-  <text x="191.5" y="382" class="val">1,202 tok</text>
+  <rect x="132" y="366" width="57.7" height="22" rx="4" fill="#2563eb" opacity="0.92"/>
+  <text x="197.7" y="382" class="val">1,345 tok</text>
   <text x="46" y="418" class="label">dsh</text>
-  <rect x="132" y="402" width="217.0" height="22" rx="4" fill="#7c3aed" opacity="0.92"/>
-  <text x="357.0" y="418" class="val">5,063 tok (4.21x)</text>
+  <rect x="132" y="402" width="217.2" height="22" rx="4" fill="#7c3aed" opacity="0.92"/>
+  <text x="357.2" y="418" class="val">5,067 tok (3.77x)</text>
   <text x="46" y="454" class="label">opencode</text>
   <rect x="132" y="438" width="234.0" height="22" rx="4" fill="#64748b" opacity="0.92"/>
-  <text x="374.0" y="454" class="val">5,459 tok (4.54x)</text>
+  <text x="374.0" y="454" class="val">5,459 tok (4.06x)</text>
   <line x1="490" y1="338" x2="490" y2="476" stroke="#e2e8f0" stroke-width="1"/>
   <text x="510" y="350" class="label">GPT-6.2 Sol Tokenizer (baekji vs Codex CLI)</text>
   <text x="510" y="382" class="label">baekji</text>
-  <rect x="596" y="366" width="18.6" height="22" rx="4" fill="#2563eb" opacity="0.92"/>
-  <text x="622.6" y="382" class="val">985 tok</text>
+  <rect x="596" y="366" width="20.8" height="22" rx="4" fill="#2563eb" opacity="0.92"/>
+  <text x="624.8" y="382" class="val">1,101 tok</text>
   <text x="510" y="418" class="label">codex-cli</text>
   <rect x="596" y="402" width="228.0" height="22" rx="4" fill="#0f766e" opacity="0.92"/>
-  <text x="832.0" y="418" class="val">12,067 tok (12.25x)</text>
+  <text x="832.0" y="418" class="val">12,067 tok (10.96x)</text>
 </svg>
