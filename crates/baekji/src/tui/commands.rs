@@ -8,7 +8,7 @@ use baekji_core::AgentKernel;
 use baekji_protocol::{ApprovalMode, EvalStreamEvent, ThinkingLevel, UserPreferences};
 use baekji_providers::AuthStore;
 use base64::Engine as _;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind};
 use futures::StreamExt;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -899,6 +899,8 @@ async fn run_streaming_diff_review(
     let mut spinner_tick = 0usize;
     let empty_input = InputBuffer::default();
     let mut live_headline = format!("Running read-only review ({reviewer_label})...");
+    let mut review_toast = super::TransientToast::default();
+    let mut last_review_ctrl_c: Option<Instant> = None;
 
     transcript.push_lines(vec![
         Line::from(""),
@@ -912,13 +914,24 @@ async fn run_streaming_diff_review(
     transcript.scroll_to_bottom();
 
     let res = loop {
+        let now = Instant::now();
         let elapsed = started.elapsed().as_secs_f64();
+        let toast_part = review_toast
+            .active(now)
+            .map(|m| format!(" · {m}"))
+            .unwrap_or_default();
+        let scroll_part = transcript
+            .scroll_badge()
+            .map(|b| format!(" · {b}"))
+            .unwrap_or_default();
         let screen = ScreenState {
             header_model: header_model.to_string(),
             header_thinking: header_thinking.to_string(),
             header_thinking_supported,
             header_right: header_right.to_string(),
-            status_left: format!("/review ({reviewer_label}) · {elapsed:.1}s"),
+            status_left: format!(
+                "/review ({reviewer_label}) · {elapsed:.1}s{toast_part}{scroll_part}"
+            ),
             status_right: "Esc cancel".to_string(),
             status_warn: false,
             busy: true,
@@ -978,17 +991,68 @@ async fn run_streaming_diff_review(
                 }
             }
             Some(Ok(ev)) = events.next() => {
-                if let Event::Key(k) = ev {
-                    if k.kind == KeyEventKind::Release {
-                        continue;
+                match ev {
+                    Event::Key(k) => {
+                        if k.kind == KeyEventKind::Release {
+                            continue;
+                        }
+                        if k.code == KeyCode::PageUp {
+                            transcript.scroll_up(10);
+                            continue;
+                        }
+                        if k.code == KeyCode::PageDown {
+                            transcript.scroll_down(10);
+                            continue;
+                        }
+                        let key_now = Instant::now();
+                        match super::decide_busy_interrupt(
+                            k,
+                            transcript.has_selection(),
+                            false,
+                            last_review_ctrl_c,
+                            key_now,
+                        ) {
+                            super::BusyInterruptDecision::CopySelection => {
+                                if let Some(msg) = super::copy_active_selection(transcript) {
+                                    review_toast.set(msg, key_now);
+                                }
+                                last_review_ctrl_c = None;
+                            }
+                            super::BusyInterruptDecision::NoSelectionHint => {
+                                review_toast.set(super::NO_SELECTION_COPY_HINT, key_now);
+                                last_review_ctrl_c = None;
+                            }
+                            super::BusyInterruptDecision::ClearSelection => {
+                                transcript.clear_selection();
+                                last_review_ctrl_c = None;
+                            }
+                            super::BusyInterruptDecision::ArmCtrlC => {
+                                last_review_ctrl_c = Some(key_now);
+                                review_toast.set(
+                                    "Press Ctrl+C again to cancel (or Esc)",
+                                    key_now,
+                                );
+                            }
+                            super::BusyInterruptDecision::CancelTurn => {
+                                last_review_ctrl_c = None;
+                                review_toast.clear();
+                                cancel.cancel();
+                                live_headline = "Cancelling review...".into();
+                            }
+                            super::BusyInterruptDecision::ClearInput
+                            | super::BusyInterruptDecision::PassThrough => {
+                                last_review_ctrl_c = None;
+                            }
+                        }
                     }
-                    let is_cancel = k.code == KeyCode::Esc
-                        || (k.code == KeyCode::Char('c')
-                            && k.modifiers.contains(KeyModifiers::CONTROL));
-                    if is_cancel {
-                        cancel.cancel();
-                        live_headline = "Cancelling review...".into();
+                    Event::Mouse(m) => {
+                        let mut toast = String::new();
+                        super::handle_mouse_event(transcript, m, &mut toast);
+                        if !toast.is_empty() {
+                            review_toast.set(toast, Instant::now());
+                        }
                     }
+                    _ => {}
                 }
             }
         }

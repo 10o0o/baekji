@@ -23,9 +23,12 @@ use commands::{
 use completion::{CompletionPopup, FileIndex, compute_completion};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, EventStream, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
+};
 use futures::StreamExt;
 use input::{InputBuffer, PromptHistory};
 use permissions_ui::{ActivePermissionsPanel, PermissionsAction};
@@ -50,6 +53,7 @@ use viewport::{
 
 struct TerminalGuard {
     suspended: bool,
+    keyboard_enhanced: bool,
 }
 
 impl TerminalGuard {
@@ -57,7 +61,16 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         crossterm::execute!(stdout, EnableBracketedPaste)?;
-        Ok(Self { suspended: false })
+        let keyboard_enhanced = matches!(supports_keyboard_enhancement(), Ok(true))
+            && crossterm::execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
+        Ok(Self {
+            suspended: false,
+            keyboard_enhanced,
+        })
     }
 
     fn suspend(&mut self) {
@@ -65,6 +78,9 @@ impl TerminalGuard {
             return;
         }
         let mut stdout = io::stdout();
+        if self.keyboard_enhanced {
+            let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
+        }
         let _ = crossterm::execute!(
             stdout,
             DisableMouseCapture,
@@ -82,6 +98,12 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         crossterm::execute!(stdout, EnableBracketedPaste)?;
+        if self.keyboard_enhanced {
+            let _ = crossterm::execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            );
+        }
         self.suspended = false;
         Ok(())
     }
@@ -355,6 +377,11 @@ async fn tui_loop(
                         continue;
                     }
                     dirty = true;
+                    if is_copy_shortcut(key) {
+                        status_note = copy_active_selection(&mut transcript)
+                            .unwrap_or_else(|| NO_SELECTION_COPY_HINT.into());
+                        continue;
+                    }
                     let action =
                         panel.handle_key(key, kernel.approval_mode(), kernel.permission_rules());
                     match action {
@@ -447,13 +474,19 @@ async fn tui_loop(
                         continue;
                     }
                     dirty = true;
+                    if is_copy_shortcut(key) {
+                        status_note = copy_active_selection(&mut transcript)
+                            .unwrap_or_else(|| NO_SELECTION_COPY_HINT.into());
+                        continue;
+                    }
+                    if is_plain_ctrl_c(key) {
+                        input.clear();
+                        secret_prompt_provider = None;
+                        status_note = format!("Cancelled /connect {prov}");
+                        continue;
+                    }
                     match key.code {
                         KeyCode::Esc => {
-                            input.clear();
-                            secret_prompt_provider = None;
-                            status_note = format!("Cancelled /connect {prov}");
-                        }
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             input.clear();
                             secret_prompt_provider = None;
                             status_note = format!("Cancelled /connect {prov}");
@@ -589,18 +622,17 @@ async fn tui_loop(
                     IdleAction::ScrollDown(n) => {
                         transcript.scroll_down(n);
                     }
+                    IdleAction::CopySelection => {
+                        last_empty_esc = None;
+                        last_empty_ctrl_c = None;
+                        status_note = copy_active_selection(&mut transcript)
+                            .unwrap_or_else(|| NO_SELECTION_COPY_HINT.into());
+                    }
                     IdleAction::CtrlC => {
                         last_empty_esc = None;
                         popup = None;
-                        if transcript.has_selection() {
-                            if let Some(sel_txt) = transcript.extract_selected_text() {
-                                copy_to_clipboard(&sel_txt);
-                                status_note = format!(
-                                    "Copied {} chars to clipboard",
-                                    sel_txt.chars().count()
-                                );
-                            }
-                            transcript.clear_selection();
+                        if let Some(msg) = copy_active_selection(&mut transcript) {
+                            status_note = msg;
                             last_empty_ctrl_c = None;
                         } else if !input.is_empty() {
                             input.clear();
@@ -609,7 +641,7 @@ async fn tui_loop(
                             last_empty_ctrl_c = None;
                             status_note = "Cleared input (press Ctrl+C twice to exit)".into();
                         } else if last_empty_ctrl_c
-                            .is_some_and(|t| t.elapsed() <= Duration::from_millis(1500))
+                            .is_some_and(|t| t.elapsed() <= CTRL_C_DOUBLE_TAP_WINDOW)
                         {
                             break;
                         } else {
@@ -619,6 +651,11 @@ async fn tui_loop(
                     }
                     IdleAction::EscEmpty => {
                         last_empty_ctrl_c = None;
+                        if transcript.has_selection() {
+                            transcript.clear_selection();
+                            last_empty_esc = None;
+                            continue;
+                        }
                         let is_double = last_empty_esc
                             .is_some_and(|t| t.elapsed() <= Duration::from_millis(700));
                         if is_double {
@@ -1140,6 +1177,8 @@ async fn run_agent_turn(
     let mut thinking_buf = String::new();
     let mut thinking_chars: usize = 0;
     let mut live_headline = "Thinking...".to_string();
+    let mut busy_toast = TransientToast::default();
+    let mut last_busy_ctrl_c: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut spinner_tick = 0usize;
     let started = Instant::now();
@@ -1149,6 +1188,7 @@ async fn run_agent_turn(
         tokio::pin!(run_fut);
 
         loop {
+            let now = Instant::now();
             let elapsed = started.elapsed().as_secs_f64();
             let live_preview = md.live_table_preview();
             let live_tail = md.pending_tail().to_string();
@@ -1157,8 +1197,16 @@ async fn run_agent_turn(
             } else {
                 format!(" | queued: {}", queued_prompts.len())
             };
+            let toast_part = busy_toast
+                .active(now)
+                .map(|m| format!(" · {m}"))
+                .unwrap_or_default();
+            let scroll_part = transcript
+                .scroll_badge()
+                .map(|b| format!(" · {b}"))
+                .unwrap_or_default();
             let status_left = format!(
-                "Running {elapsed:.1}s{q_part} · {ctx_badge} · {cost_badge} · {cache_badge} · {verify_badge}"
+                "Running {elapsed:.1}s{q_part}{toast_part}{scroll_part} · {ctx_badge} · {cost_badge} · {cache_badge} · {verify_badge}"
             );
             let status_right = if pending_question.is_some() {
                 "↑↓ move · Enter select · Esc cancel".to_string()
@@ -1326,6 +1374,30 @@ async fn run_agent_turn(
                             if k.kind == KeyEventKind::Release {
                                 continue;
                             }
+                            let key_now = Instant::now();
+                            // Copy shortcut (`Ctrl+Shift+C`) NEVER cancels a running turn or modal.
+                            if is_copy_shortcut(k) {
+                                let msg = copy_active_selection(transcript)
+                                    .unwrap_or_else(|| NO_SELECTION_COPY_HINT.into());
+                                busy_toast.set(msg, key_now);
+                                last_busy_ctrl_c = None;
+                                continue;
+                            }
+                            // Plain `Ctrl+C` with an active selection copies instead of cancelling
+                            // (protects legacy terminals/tmux where `Ctrl+Shift+C` sends 0x03).
+                            if is_plain_ctrl_c(k)
+                                && let Some(msg) = copy_active_selection(transcript)
+                            {
+                                busy_toast.set(msg, key_now);
+                                last_busy_ctrl_c = None;
+                                continue;
+                            }
+                            // `Esc` clears an active drag highlight first before cancelling.
+                            if k.code == KeyCode::Esc && transcript.has_selection() {
+                                transcript.clear_selection();
+                                last_busy_ctrl_c = None;
+                                continue;
+                            }
                             if let Some(ref mut q) = pending_question {
                                 match q.handle_key(k) {
                                     QuestionAction::Continue => {}
@@ -1381,12 +1453,24 @@ async fn run_agent_turn(
                                         Some((ApprovalDecision::AllowAlways, false))
                                     }
                                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                        last_busy_ctrl_c = None;
                                         Some((ApprovalDecision::Deny, false))
                                     }
-                                    KeyCode::Char('c')
-                                        if k.modifiers.contains(KeyModifiers::CONTROL) =>
-                                    {
-                                        Some((ApprovalDecision::Deny, true))
+                                    _ if is_plain_ctrl_c(k) => {
+                                        if last_busy_ctrl_c.is_some_and(|t| {
+                                            key_now.saturating_duration_since(t)
+                                                <= CTRL_C_DOUBLE_TAP_WINDOW
+                                        }) {
+                                            last_busy_ctrl_c = None;
+                                            Some((ApprovalDecision::Deny, true))
+                                        } else {
+                                            last_busy_ctrl_c = Some(key_now);
+                                            busy_toast.set(
+                                                "Press Ctrl+C again to cancel (or n/Esc to deny)",
+                                                key_now,
+                                            );
+                                            None
+                                        }
                                     }
                                     _ => None,
                                 };
@@ -1452,46 +1536,87 @@ async fn run_agent_turn(
                                         && k.modifiers.contains(KeyModifiers::CONTROL)
                                     {
                                         *show_trace = !*show_trace;
+                                        last_busy_ctrl_c = None;
                                         None
                                     } else if k.code == KeyCode::Char('o')
                                         && k.modifiers.contains(KeyModifiers::CONTROL)
                                     {
                                         *expand_tools = !*expand_tools;
+                                        last_busy_ctrl_c = None;
                                         None
-                                    } else if k.code == KeyCode::Esc
-                                        || (k.code == KeyCode::Char('c')
-                                            && k.modifiers.contains(KeyModifiers::CONTROL))
-                                    {
-                                        cancel.cancel();
-                                        queued_prompts.clear();
-                                        busy_popup = None;
-                                        live_headline = "Cancelling active turn...".into();
-                                        transcript.push_line(Line::from(Span::styled(
-                                            "  [cancelling active turn...]",
-                                            Style::default().fg(Color::Red),
-                                        )));
+                                    } else if k.code == KeyCode::PageUp {
+                                        transcript.scroll_up(10);
+                                        None
+                                    } else if k.code == KeyCode::PageDown {
+                                        transcript.scroll_down(10);
                                         None
                                     } else {
-                                        let out = handle_busy_input_key(input, k);
-                                        if out.is_none() {
-                                            busy_popup = if input.text().starts_with('/') {
-                                                completion::compute_completion_with_state(
-                                                    input,
-                                                    catalog,
-                                                    auth_store,
-                                                    &active_provider,
-                                                    &active_model_id,
-                                                    active_thinking,
-                                                    &supported_levels,
-                                                    approval_mode,
-                                                    &skills,
-                                                    file_index,
-                                                )
-                                            } else {
+                                        match decide_busy_interrupt(
+                                            k,
+                                            false,
+                                            !input.is_empty(),
+                                            last_busy_ctrl_c,
+                                            key_now,
+                                        ) {
+                                            BusyInterruptDecision::CancelTurn => {
+                                                last_busy_ctrl_c = None;
+                                                busy_toast.clear();
+                                                cancel.cancel();
+                                                queued_prompts.clear();
+                                                busy_popup = None;
+                                                live_headline = "Cancelling active turn...".into();
+                                                transcript.push_line(Line::from(Span::styled(
+                                                    "  [cancelling active turn...]",
+                                                    Style::default().fg(Color::Red),
+                                                )));
                                                 None
-                                            };
+                                            }
+                                            BusyInterruptDecision::ClearInput => {
+                                                input.clear();
+                                                busy_popup = None;
+                                                last_busy_ctrl_c = None;
+                                                busy_toast.set(
+                                                    "Cleared input (Esc or Ctrl+C ×2 to cancel)",
+                                                    key_now,
+                                                );
+                                                None
+                                            }
+                                            BusyInterruptDecision::ArmCtrlC => {
+                                                last_busy_ctrl_c = Some(key_now);
+                                                busy_toast.set(
+                                                    "Press Ctrl+C again to cancel (or Esc)",
+                                                    key_now,
+                                                );
+                                                None
+                                            }
+                                            BusyInterruptDecision::CopySelection
+                                            | BusyInterruptDecision::ClearSelection
+                                            | BusyInterruptDecision::NoSelectionHint => None,
+                                            BusyInterruptDecision::PassThrough => {
+                                                last_busy_ctrl_c = None;
+                                                transcript.clear_selection();
+                                                let out = handle_busy_input_key(input, k);
+                                                if out.is_none() {
+                                                    busy_popup = if input.text().starts_with('/') {
+                                                        completion::compute_completion_with_state(
+                                                            input,
+                                                            catalog,
+                                                            auth_store,
+                                                            &active_provider,
+                                                            &active_model_id,
+                                                            active_thinking,
+                                                            &supported_levels,
+                                                            approval_mode,
+                                                            &skills,
+                                                            file_index,
+                                                        )
+                                                    } else {
+                                                        None
+                                                    };
+                                                }
+                                                out
+                                            }
                                         }
-                                        out
                                     }
                                 }
                             };
@@ -1557,7 +1682,7 @@ async fn run_agent_turn(
                             let mut toast = String::new();
                             handle_mouse_event(transcript, m, &mut toast);
                             if !toast.is_empty() {
-                                live_headline = toast;
+                                busy_toast.set(toast, Instant::now());
                             }
                         }
                         Event::Resize(w, _) => {
@@ -2197,7 +2322,117 @@ if ($img -ne $null) {
     Ok(Some((path, bytes.len())))
 }
 
-fn handle_mouse_event(
+pub(crate) const COPY_TOAST_TTL: Duration = Duration::from_millis(2500);
+pub(crate) const CTRL_C_DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(1500);
+pub(crate) const NO_SELECTION_COPY_HINT: &str = "Drag to select, or /copy for last response";
+
+/// Returns `true` for explicit terminal copy shortcut (`Ctrl+Shift+C` / CSI-u `Ctrl+C` uppercase).
+/// Never overlaps with `is_plain_ctrl_c`.
+pub(crate) fn is_copy_shortcut(key: KeyEvent) -> bool {
+    if !key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    matches!(
+        (key.code, key.modifiers.contains(KeyModifiers::SHIFT)),
+        (KeyCode::Char('c') | KeyCode::Char('C'), true) | (KeyCode::Char('C'), false)
+    )
+}
+
+/// Returns `true` strictly for plain `Ctrl+c` (without `Shift` or `Alt`).
+pub(crate) fn is_plain_ctrl_c(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+}
+
+/// Copies the active transcript selection (if any), clears the highlight, and returns a toast.
+pub(crate) fn copy_active_selection(transcript: &mut Transcript) -> Option<String> {
+    if !transcript.has_selection() {
+        return None;
+    }
+    let copied = transcript.extract_selected_text().map(|sel_txt| {
+        copy_to_clipboard(&sel_txt);
+        format!("✓ Copied {} chars", sel_txt.chars().count())
+    });
+    transcript.clear_selection();
+    copied
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TransientToast {
+    entry: Option<(String, Instant)>,
+}
+
+impl TransientToast {
+    pub(crate) fn set(&mut self, msg: impl Into<String>, now: Instant) {
+        self.entry = Some((msg.into(), now));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    pub(crate) fn active(&self, now: Instant) -> Option<&str> {
+        let (msg, at) = self.entry.as_ref()?;
+        if now.saturating_duration_since(*at) <= COPY_TOAST_TTL {
+            Some(msg.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BusyInterruptDecision {
+    CopySelection,
+    NoSelectionHint,
+    ClearSelection,
+    ClearInput,
+    ArmCtrlC,
+    CancelTurn,
+    PassThrough,
+}
+
+/// Pure decision function for copy-safe interrupt handling across busy TUI loops (`Running` and `/review`).
+pub(crate) fn decide_busy_interrupt(
+    key: KeyEvent,
+    has_selection: bool,
+    has_input: bool,
+    last_ctrl_c: Option<Instant>,
+    now: Instant,
+) -> BusyInterruptDecision {
+    if is_copy_shortcut(key) {
+        return if has_selection {
+            BusyInterruptDecision::CopySelection
+        } else {
+            BusyInterruptDecision::NoSelectionHint
+        };
+    }
+    if is_plain_ctrl_c(key) {
+        if has_selection {
+            return BusyInterruptDecision::CopySelection;
+        }
+        if has_input {
+            return BusyInterruptDecision::ClearInput;
+        }
+        if last_ctrl_c.is_some_and(|t| now.saturating_duration_since(t) <= CTRL_C_DOUBLE_TAP_WINDOW)
+        {
+            return BusyInterruptDecision::CancelTurn;
+        }
+        return BusyInterruptDecision::ArmCtrlC;
+    }
+    if key.code == KeyCode::Esc {
+        return if has_selection {
+            BusyInterruptDecision::ClearSelection
+        } else {
+            BusyInterruptDecision::CancelTurn
+        };
+    }
+    BusyInterruptDecision::PassThrough
+}
+
+pub(crate) fn handle_mouse_event(
     transcript: &mut Transcript,
     mouse: MouseEvent,
     status_note: &mut String,
@@ -2220,7 +2455,7 @@ fn handle_mouse_event(
         MouseEventKind::Up(MouseButton::Left) => {
             if let Some(text) = transcript.finish_selection() {
                 copy_to_clipboard(&text);
-                *status_note = format!("Copied {} chars to clipboard", text.chars().count());
+                *status_note = format!("✓ Copied {} chars", text.chars().count());
                 true
             } else {
                 false
@@ -2234,6 +2469,7 @@ enum IdleAction {
     Continue,
     ScrollUp(usize),
     ScrollDown(usize),
+    CopySelection,
     CtrlC,
     EscEmpty,
     CycleThinking,
@@ -2250,9 +2486,12 @@ fn handle_idle_key(
     history: &mut PromptHistory,
     key: KeyEvent,
 ) -> IdleAction {
+    if is_copy_shortcut(key) {
+        return IdleAction::CopySelection;
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
-            KeyCode::Char('c') => return IdleAction::CtrlC,
+            KeyCode::Char('c') if is_plain_ctrl_c(key) => return IdleAction::CtrlC,
             KeyCode::Char('d') if input.is_empty() => return IdleAction::Quit,
             KeyCode::Char('t') => return IdleAction::ToggleTrace,
             KeyCode::Char('o') => return IdleAction::ToggleToolExpand,
@@ -2856,5 +3095,132 @@ mod tests {
             KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
         );
         assert_eq!(input.text(), "abc");
+    }
+
+    #[test]
+    fn separates_copy_shortcut_from_plain_ctrl_c_across_protocols() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let ctrl_shift_lower = KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let ctrl_shift_upper = KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let csi_u_upper = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL);
+        let ctrl_alt_c = KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+
+        assert!(is_plain_ctrl_c(ctrl_c));
+        assert!(!is_copy_shortcut(ctrl_c));
+
+        for copy_key in [ctrl_shift_lower, ctrl_shift_upper, csi_u_upper] {
+            assert!(is_copy_shortcut(copy_key));
+            assert!(!is_plain_ctrl_c(copy_key));
+        }
+
+        assert!(!is_plain_ctrl_c(ctrl_alt_c));
+        assert!(!is_copy_shortcut(ctrl_alt_c));
+
+        // Idle key handler maps Ctrl+Shift+C to CopySelection and never CtrlC
+        let mut input = InputBuffer::default();
+        let mut history = PromptHistory::default();
+        assert!(matches!(
+            handle_idle_key(&mut input, &mut history, ctrl_shift_upper),
+            IdleAction::CopySelection
+        ));
+        assert!(matches!(
+            handle_idle_key(&mut input, &mut history, ctrl_c),
+            IdleAction::CtrlC
+        ));
+    }
+
+    #[test]
+    fn busy_interrupt_protects_copy_and_requires_double_ctrl_c_while_esc_cancels_immediately() {
+        let now = Instant::now();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let ctrl_shift_c = KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Ctrl+Shift+C NEVER cancels regardless of selection or prior Ctrl+C arm
+        assert_eq!(
+            decide_busy_interrupt(ctrl_shift_c, true, false, Some(now), now),
+            BusyInterruptDecision::CopySelection
+        );
+        assert_eq!(
+            decide_busy_interrupt(ctrl_shift_c, false, false, Some(now), now),
+            BusyInterruptDecision::NoSelectionHint
+        );
+
+        // Plain Ctrl+C with active selection copies instead of cancelling (legacy terminal safety)
+        assert_eq!(
+            decide_busy_interrupt(ctrl_c, true, false, Some(now), now),
+            BusyInterruptDecision::CopySelection
+        );
+
+        // Plain Ctrl+C with non-empty draft clears input first
+        assert_eq!(
+            decide_busy_interrupt(ctrl_c, false, true, None, now),
+            BusyInterruptDecision::ClearInput
+        );
+
+        // Plain Ctrl+C with empty input requires double-tap within 1.5s
+        assert_eq!(
+            decide_busy_interrupt(ctrl_c, false, false, None, now),
+            BusyInterruptDecision::ArmCtrlC
+        );
+        assert_eq!(
+            decide_busy_interrupt(
+                ctrl_c,
+                false,
+                false,
+                Some(now),
+                now + Duration::from_millis(800)
+            ),
+            BusyInterruptDecision::CancelTurn
+        );
+        assert_eq!(
+            decide_busy_interrupt(
+                ctrl_c,
+                false,
+                false,
+                Some(now),
+                now + Duration::from_millis(2000)
+            ),
+            BusyInterruptDecision::ArmCtrlC
+        );
+
+        // Esc clears selection first, otherwise cancels immediately
+        assert_eq!(
+            decide_busy_interrupt(esc, true, false, None, now),
+            BusyInterruptDecision::ClearSelection
+        );
+        assert_eq!(
+            decide_busy_interrupt(esc, false, false, None, now),
+            BusyInterruptDecision::CancelTurn
+        );
+    }
+
+    #[test]
+    fn transient_toast_expires_after_ttl() {
+        let mut toast = TransientToast::default();
+        let t0 = Instant::now();
+        toast.set("✓ Copied 42 chars", t0);
+        assert_eq!(
+            toast.active(t0 + Duration::from_millis(1000)),
+            Some("✓ Copied 42 chars")
+        );
+        assert_eq!(
+            toast.active(t0 + COPY_TOAST_TTL + Duration::from_millis(1)),
+            None
+        );
+        toast.clear();
+        assert_eq!(toast.active(t0), None);
     }
 }

@@ -154,7 +154,7 @@ impl ActivePermissionsPanel {
         current_mode: ApprovalMode,
         rules: &PermissionRules,
     ) -> PermissionsAction {
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if super::is_plain_ctrl_c(key) {
             return PermissionsAction::Close;
         }
 

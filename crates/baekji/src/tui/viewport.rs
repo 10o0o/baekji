@@ -1025,6 +1025,17 @@ fn render_footer_bar(
             } else {
                 Style::default().fg(theme::muted())
             }
+        } else if trimmed.starts_with("✓ ") {
+            Style::default()
+                .fg(theme::green())
+                .add_modifier(Modifier::BOLD)
+        } else if trimmed.starts_with("Press Ctrl+C")
+            || trimmed.starts_with("Drag to select")
+            || trimmed.starts_with("Cleared input")
+        {
+            Style::default()
+                .fg(theme::accent())
+                .add_modifier(Modifier::BOLD)
         } else if trimmed.starts_with("undo:") {
             Style::default().fg(theme::purple())
         } else {

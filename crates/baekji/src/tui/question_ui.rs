@@ -57,7 +57,7 @@ impl ActiveQuestionPrompt {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> QuestionAction {
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if super::is_plain_ctrl_c(key) {
             self.finish(None);
             return QuestionAction::Cancelled;
         }
