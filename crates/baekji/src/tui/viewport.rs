@@ -361,6 +361,35 @@ impl InlineTerminal {
         Ok(())
     }
 
+    /// Reflows the entire in-memory transcript cleanly whenever terminal width or height changes
+    /// (e.g. split pane <-> fullscreen), clearing stale hard-wrapped lines & ghost borders and
+    /// re-anchoring the bottom pane at `(0, term_h - desired_h)`.
+    fn reflow_all_history(
+        &mut self,
+        all_lines: &[Line<'static>],
+        term_w: u16,
+        term_h: u16,
+        desired_h: u16,
+    ) -> Result<()> {
+        let new_max_hist = term_h.saturating_sub(desired_h);
+        let (out, next_history_rows) = build_reflow_sequence(all_lines, term_w, term_h, desired_h);
+        let mut stdout = io::stdout();
+        stdout.write_all(out.as_bytes())?;
+        stdout.flush()?;
+
+        self.history_rows = next_history_rows;
+        self.current_height = desired_h;
+        self.last_term_w = term_w;
+        self.last_term_h = term_h;
+        self.term = Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, new_max_hist, term_w, desired_h)),
+            },
+        )?;
+        Ok(())
+    }
+
     /// Flushes newly committed lines above the bottom-anchored pane (and/or resizes/repositions
     /// the bottom pane) in a single atomic write so history grows naturally from the top while the
     /// input box & status bar remain pinned to the bottom of the screen at all times.
@@ -371,9 +400,7 @@ impl InlineTerminal {
         term_h: u16,
         desired_h: u16,
     ) -> Result<()> {
-        let pane_changed = desired_h != self.current_height
-            || term_w != self.last_term_w
-            || term_h != self.last_term_h;
+        let pane_changed = desired_h != self.current_height;
         if lines.is_empty() && !pane_changed {
             return Ok(());
         }
@@ -506,17 +533,23 @@ impl InlineTerminal {
         .min(term_h.saturating_sub(1).max(4))
         .max(4);
 
-        // 2. Flush newly committed lines into native scrollback & keep pane pinned to bottom.
+        // 2. If terminal dimensions changed (split <-> fullscreen), reflow the entire transcript
+        //    at the new width so lines never stay stuck at narrow split wrapping.
         let pending = transcript.take_pending_flush();
-        let mut wrapped: Vec<Line<'static>> = Vec::new();
-        if !pending.is_empty() && term_w >= 8 {
-            let content_w = term_w.saturating_sub(2).max(4) as usize;
-            wrapped.reserve(pending.len());
-            for line in &pending {
-                wrap_styled_line(line, content_w, &mut wrapped);
+        let resized = term_w != self.last_term_w || term_h != self.last_term_h;
+        if resized && term_w >= 8 {
+            self.reflow_all_history(&transcript.lines, term_w, term_h, desired_h)?;
+        } else {
+            let mut wrapped: Vec<Line<'static>> = Vec::new();
+            if !pending.is_empty() && term_w >= 8 {
+                let content_w = term_w.saturating_sub(2).max(4) as usize;
+                wrapped.reserve(pending.len());
+                for line in &pending {
+                    wrap_styled_line(line, content_w, &mut wrapped);
+                }
             }
+            self.sync_history_and_pane(&wrapped, term_w, term_h, desired_h)?;
         }
-        self.sync_history_and_pane(&wrapped, term_w, term_h, desired_h)?;
 
         // 3. Render only the compact live bottom area inside `Viewport::Inline`.
         self.term.draw(|frame| {
@@ -1421,6 +1454,38 @@ fn pad_or_truncate(s: &str, width: usize) -> String {
     }
 }
 
+/// Builds the atomic ANSI sequence that clears stale narrow/ghost lines (`\x1b[3J\x1b[2J\x1b[H`)
+/// and reflows `all_lines` cleanly to `term_w`, returning `(ansi_output, next_history_rows)`.
+fn build_reflow_sequence(
+    all_lines: &[Line<'static>],
+    term_w: u16,
+    term_h: u16,
+    desired_h: u16,
+) -> (String, u16) {
+    let content_w = term_w.saturating_sub(2).max(4) as usize;
+    let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(all_lines.len());
+    for line in all_lines {
+        wrap_styled_line(line, content_w, &mut wrapped);
+    }
+
+    let (next_history_rows, extra_scroll) =
+        compute_bottom_scroll_plan(0, wrapped.len(), term_h, desired_h);
+
+    let mut out = String::with_capacity(wrapped.len().saturating_mul(96) + 32);
+    out.push_str("\x1b[3J\x1b[2J\x1b[H");
+    for line in &wrapped {
+        format_line_ansi_into(line, " ", &mut out);
+        out.push_str("\r\n");
+    }
+    if extra_scroll > 0 {
+        let _ = write!(out, "\x1b[{};1H", term_h.max(1));
+        for _ in 0..extra_scroll {
+            out.push('\n');
+        }
+    }
+    (out, next_history_rows)
+}
+
 /// Computes `(next_history_rows, extra_bottom_scroll_lines)` after writing `new_lines` starting at
 /// `start_row` on a terminal of height `term_h` whose bottom `desired_h` rows are reserved for the
 /// bottom-anchored input/status pane.
@@ -1566,5 +1631,21 @@ mod tests {
         assert_eq!(compute_bottom_scroll_plan(6, 0, 10, 7), (3, 3));
         // Pane shrinks (7 -> 4, max_hist = 6) with 0 new lines while history was at 3 -> stay at 3, 0 scroll
         assert_eq!(compute_bottom_scroll_plan(3, 0, 10, 4), (3, 0));
+    }
+
+    #[test]
+    fn reflow_sequence_restores_full_width_after_narrow_split() {
+        let long_line = Line::from(
+            "This is a long sentence that wraps into multiple lines in a narrow split pane and must unwrap cleanly back to a single line in fullscreen.",
+        );
+        let (narrow_out, narrow_rows) =
+            build_reflow_sequence(std::slice::from_ref(&long_line), 40, 20, 4);
+        let (wide_out, wide_rows) =
+            build_reflow_sequence(std::slice::from_ref(&long_line), 160, 20, 4);
+
+        assert!(narrow_out.starts_with("\x1b[3J\x1b[2J\x1b[H"));
+        assert!(wide_out.starts_with("\x1b[3J\x1b[2J\x1b[H"));
+        assert!(narrow_rows >= 3, "narrow split should wrap across rows");
+        assert_eq!(wide_rows, 1, "fullscreen reflow must unwrap back to 1 row");
     }
 }

@@ -174,6 +174,7 @@ async fn tui_loop(
     };
     let mut events = EventStream::new();
     let mut dirty = true;
+    let mut resize_debounce: Option<Instant> = None;
 
     let repo_loc = detect_repo_location(kernel.cwd());
     push_welcome_card(&mut transcript, kernel, auth_store, &catalog, &repo_loc);
@@ -289,11 +290,29 @@ async fn tui_loop(
                 }
                 continue;
             }
+            () = async {
+                if let Some(deadline) = resize_debounce {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+            }, if resize_debounce.is_some() => {
+                resize_debounce = None;
+                dirty = true;
+                continue;
+            }
             ev_opt = events.next() => {
                 let Some(ev_res) = ev_opt else { break; };
                 ev_res?
             }
         };
+
+        if matches!(ev, Event::Resize(_, _)) {
+            resize_debounce = Some(Instant::now() + Duration::from_millis(60));
+            continue;
+        }
+        if resize_debounce.is_some() {
+            resize_debounce = None;
+            dirty = true;
+        }
 
         let hdr = build_header_parts(kernel, &catalog, &repo_loc);
 
