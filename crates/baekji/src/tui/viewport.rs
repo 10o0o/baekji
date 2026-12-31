@@ -1,7 +1,10 @@
 use crate::tui::completion::CompletionPopup;
 use crate::tui::input::InputBuffer;
+use crate::tui::permissions_ui::ActivePermissionsPanel;
 use crate::tui::question_ui::ActiveQuestionPrompt;
 use anyhow::Result;
+use baekji_core::PermissionRules;
+use baekji_protocol::ApprovalMode;
 use crossterm::cursor::MoveTo;
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use ratatui::backend::CrosstermBackend;
@@ -205,6 +208,13 @@ pub struct ApprovalView<'a> {
     pub suggested_prefix: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+pub struct PermissionsPanelView<'a> {
+    pub panel: &'a ActivePermissionsPanel,
+    pub mode: ApprovalMode,
+    pub rules: &'a PermissionRules,
+}
+
 pub struct ScreenState<'a> {
     pub header_model: String,
     pub header_thinking: String,
@@ -224,6 +234,7 @@ pub struct ScreenState<'a> {
     pub completion: Option<&'a CompletionPopup>,
     pub pending_question: Option<&'a ActiveQuestionPrompt>,
     pub pending_approval: Option<ApprovalView<'a>>,
+    pub permissions_panel: Option<PermissionsPanelView<'a>>,
 }
 
 /// Manages a Codex/Claude-Code-style `Viewport::Inline` terminal with native terminal scrollback.
@@ -428,11 +439,19 @@ impl InlineTerminal {
         let max_input_rows = if state.busy { 4 } else { 6 };
         let input_box_height = visual_input_rows.clamp(1, max_input_rows) + 2;
 
-        let question_height = state
-            .pending_question
-            .map(|q| q.desired_height())
+        let perm_height = state
+            .permissions_panel
+            .map(|p| p.panel.desired_height(p.rules))
             .unwrap_or(0);
-        let approval_height = if question_height > 0 {
+        let question_height = if perm_height > 0 {
+            0u16
+        } else {
+            state
+                .pending_question
+                .map(|q| q.desired_height())
+                .unwrap_or(0)
+        };
+        let approval_height = if perm_height > 0 || question_height > 0 {
             0u16
         } else {
             match state.pending_approval {
@@ -441,7 +460,7 @@ impl InlineTerminal {
                 None => 0u16,
             }
         };
-        let pop_height = if question_height == 0 && approval_height == 0 {
+        let pop_height = if perm_height == 0 && question_height == 0 && approval_height == 0 {
             state
                 .completion
                 .map(|pop| (pop.items.len() as u16).clamp(1, 7) + 2)
@@ -449,11 +468,12 @@ impl InlineTerminal {
         } else {
             0u16
         };
-        let activity_height = if state.busy && question_height == 0 && approval_height == 0 {
-            1u16
-        } else {
-            0u16
-        };
+        let activity_height =
+            if state.busy && perm_height == 0 && question_height == 0 && approval_height == 0 {
+                1u16
+            } else {
+                0u16
+            };
 
         let mut live_wrapped: Vec<Line<'static>> = Vec::new();
         if state.busy {
@@ -477,6 +497,7 @@ impl InlineTerminal {
 
         let desired_h = (live_height
             + activity_height
+            + perm_height
             + question_height
             + approval_height
             + pop_height
@@ -514,7 +535,9 @@ impl InlineTerminal {
             if activity_height > 0 {
                 constraints.push(Constraint::Length(activity_height));
             }
-            if question_height > 0 {
+            if perm_height > 0 {
+                constraints.push(Constraint::Length(perm_height));
+            } else if question_height > 0 {
                 constraints.push(Constraint::Length(question_height));
             } else if approval_height > 0 {
                 constraints.push(Constraint::Length(approval_height));
@@ -548,7 +571,12 @@ impl InlineTerminal {
                 );
                 idx += 1;
             }
-            if question_height > 0
+            if perm_height > 0
+                && let Some(p) = state.permissions_panel
+            {
+                render_permissions_card(frame, inset_h(chunks[idx], 1), p);
+                idx += 1;
+            } else if question_height > 0
                 && let Some(q) = state.pending_question
             {
                 render_question_card(frame, inset_h(chunks[idx], 1), q);
@@ -607,11 +635,19 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
         let max_rows = if state.busy { 4 } else { 6 };
         let input_box_height = visual_input_rows.clamp(1, max_rows) + 2;
 
-        let question_height = state
-            .pending_question
-            .map(|q| q.desired_height())
+        let perm_height = state
+            .permissions_panel
+            .map(|p| p.panel.desired_height(p.rules))
             .unwrap_or(0);
-        let approval_height = if question_height > 0 {
+        let question_height = if perm_height > 0 {
+            0u16
+        } else {
+            state
+                .pending_question
+                .map(|q| q.desired_height())
+                .unwrap_or(0)
+        };
+        let approval_height = if perm_height > 0 || question_height > 0 {
             0u16
         } else {
             match state.pending_approval {
@@ -620,7 +656,7 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
                 None => 0u16,
             }
         };
-        let pop_height = if question_height == 0 && approval_height == 0 {
+        let pop_height = if perm_height == 0 && question_height == 0 && approval_height == 0 {
             state
                 .completion
                 .map(|pop| (pop.items.len() as u16).clamp(1, 7) + 2)
@@ -628,11 +664,12 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
         } else {
             0u16
         };
-        let activity_height = if state.busy && question_height == 0 && approval_height == 0 {
-            1u16
-        } else {
-            0u16
-        };
+        let activity_height =
+            if state.busy && perm_height == 0 && question_height == 0 && approval_height == 0 {
+                1u16
+            } else {
+                0u16
+            };
 
         let mut constraints = vec![
             Constraint::Min(3), // full-height scrollable transcript + scrollbar
@@ -640,7 +677,9 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
         if activity_height > 0 {
             constraints.push(Constraint::Length(activity_height));
         }
-        if question_height > 0 {
+        if perm_height > 0 {
+            constraints.push(Constraint::Length(perm_height));
+        } else if question_height > 0 {
             constraints.push(Constraint::Length(question_height));
         } else if approval_height > 0 {
             constraints.push(Constraint::Length(approval_height));
@@ -678,7 +717,12 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
             idx += 1;
         }
 
-        if question_height > 0
+        if perm_height > 0
+            && let Some(p) = state.permissions_panel
+        {
+            render_permissions_card(frame, inset_h(chunks[idx], 1), p);
+            idx += 1;
+        } else if question_height > 0
             && let Some(q) = state.pending_question
         {
             render_question_card(frame, inset_h(chunks[idx], 1), q);
@@ -1068,6 +1112,28 @@ fn render_completion_popup(frame: &mut ratatui::Frame<'_>, area: Rect, pop: &Com
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme::border()))
             .title(Span::styled(title, Style::default().fg(theme::muted()))),
+    );
+    frame.render_widget(widget, area);
+}
+
+fn render_permissions_card(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    view: PermissionsPanelView<'_>,
+) {
+    let inner_w = area.width.saturating_sub(4) as usize;
+    let lines = view.panel.render_lines(view.mode, view.rules, inner_w);
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme::accent()))
+            .title(Span::styled(
+                " Permissions & Sandbox ",
+                Style::default()
+                    .fg(theme::accent())
+                    .add_modifier(Modifier::BOLD),
+            )),
     );
     frame.render_widget(widget, area);
 }

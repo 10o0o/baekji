@@ -26,6 +26,7 @@ pub enum SlashOutcome {
     PasteClipboardImage,
     ClearScreen,
     RefreshCatalog,
+    OpenPermissionsPanel { local: bool },
     ConnectOAuth { device_code: bool },
     PromptApiKey { provider: String },
     Quit,
@@ -931,6 +932,7 @@ async fn run_streaming_diff_review(
             completion: None,
             pending_question: None,
             pending_approval: None,
+            permissions_panel: None,
         };
         terminal.draw(transcript, &screen)?;
 
@@ -1102,58 +1104,7 @@ fn handle_permissions_command(
     }
 
     if rest.is_empty() {
-        let backend = baekji_tools::detect_sandbox_backend();
-        let rules = kernel.permission_rules();
-        let mut lines = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                format!(
-                    "Sandbox & Permissions (mode: {} · sandbox: {})",
-                    kernel.approval_mode().as_str(),
-                    backend.as_str()
-                ),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                format!(
-                    "  global: {}  |  local: {}",
-                    baekji_core::PermissionRules::default_user_path().display(),
-                    baekji_core::PermissionRules::repo_path(kernel.cwd()).display()
-                ),
-                Style::default().fg(Color::DarkGray),
-            )),
-            Line::from(Span::styled(
-                "  usage: /permissions [--local] <allow|ask|deny|remove> <pattern>  |  /permissions [--local] reset",
-                Style::default().fg(Color::DarkGray),
-            )),
-        ];
-        if rules.allow.is_empty() && rules.ask.is_empty() && rules.deny.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "  (no custom rules — press [a] on an approval card or run `/permissions allow git *`)",
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else {
-            for p in &rules.allow {
-                lines.push(Line::from(format!("  [allow] {p}")));
-            }
-            for p in &rules.ask {
-                lines.push(Line::from(format!("  [ask]   {p}")));
-            }
-            for p in &rules.deny {
-                lines.push(Line::from(format!("  [deny]  {p}")));
-            }
-        }
-        transcript.push_lines(lines);
-        transcript.scroll_to_bottom();
-        return Ok(SlashOutcome::Note(format!(
-            "Sandbox: {} · {} allow / {} ask / {} deny",
-            backend.as_str(),
-            rules.allow.len(),
-            rules.ask.len(),
-            rules.deny.len()
-        )));
+        return Ok(SlashOutcome::OpenPermissionsPanel { local });
     }
 
     let mut split = rest.splitn(2, char::is_whitespace);

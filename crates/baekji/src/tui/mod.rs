@@ -2,6 +2,7 @@ mod catalog;
 mod commands;
 mod completion;
 mod input;
+mod permissions_ui;
 mod question_ui;
 mod render;
 mod sessions;
@@ -27,6 +28,7 @@ use crossterm::event::{
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use futures::StreamExt;
 use input::{InputBuffer, PromptHistory};
+use permissions_ui::{ActivePermissionsPanel, PermissionsAction};
 use question_ui::{ActiveQuestionPrompt, QuestionAction};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -41,7 +43,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use viewport::{ApprovalView, InlineTerminal, ScreenState, Transcript, theme, truncate_to_width};
+use viewport::{
+    ApprovalView, InlineTerminal, PermissionsPanelView, ScreenState, Transcript, theme,
+    truncate_to_width,
+};
 
 struct TerminalGuard {
     suspended: bool,
@@ -155,6 +160,7 @@ async fn tui_loop(
 
     let mut popup: Option<CompletionPopup> = None;
     let mut secret_prompt_provider: Option<String> = None;
+    let mut active_permissions: Option<ActivePermissionsPanel> = None;
     let mut show_trace = false;
     let mut expand_tools = false;
     let mut last_tool_card: Option<LastToolCard> = None;
@@ -190,6 +196,7 @@ async fn tui_loop(
     loop {
         // Drain type-ahead queued prompts automatically once idle.
         if secret_prompt_provider.is_none()
+            && active_permissions.is_none()
             && let Some(next_queued) = queued_prompts.pop_front()
         {
             let hdr = build_header_parts(kernel, &catalog, &repo_loc);
@@ -208,6 +215,7 @@ async fn tui_loop(
                 &mut history,
                 &mut queued_prompts,
                 &mut secret_prompt_provider,
+                &mut active_permissions,
                 &file_index,
                 &repo_loc,
                 &hdr,
@@ -234,7 +242,12 @@ async fn tui_loop(
                 kernel,
                 &input,
                 secret_prompt_provider.as_deref(),
-                popup.as_ref(),
+                if active_permissions.is_none() {
+                    popup.as_ref()
+                } else {
+                    None
+                },
+                active_permissions.as_ref(),
                 &hdr,
                 show_trace,
                 expand_tools,
@@ -283,6 +296,94 @@ async fn tui_loop(
         };
 
         let hdr = build_header_parts(kernel, &catalog, &repo_loc);
+
+        // Interactive 4-tab Permissions & Sandbox panel (`/permissions`)
+        if let Some(ref mut panel) = active_permissions {
+            match ev {
+                Event::Key(key) => {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    dirty = true;
+                    let action =
+                        panel.handle_key(key, kernel.approval_mode(), kernel.permission_rules());
+                    match action {
+                        PermissionsAction::Continue => {}
+                        PermissionsAction::SetMode(mode) => {
+                            kernel.set_approval_mode(mode);
+                            save_kernel_preferences(kernel);
+                            panel.set_feedback(
+                                format!("✓ Approval mode -> {}", mode.as_str()),
+                                true,
+                            );
+                            status_note = format!("Mode: {}", mode.as_str());
+                        }
+                        PermissionsAction::AddRule {
+                            kind,
+                            pattern,
+                            local,
+                        } => match kernel.add_permission_rule(kind, &pattern, local) {
+                            Ok((true, path)) => {
+                                panel.set_feedback(
+                                    format!(
+                                        "✓ Added [{kind}] `{pattern}` ({})",
+                                        if local { "local" } else { "global" }
+                                    ),
+                                    true,
+                                );
+                                status_note = format!("Saved {kind} rule -> {}", path.display());
+                            }
+                            Ok((false, _)) => {
+                                panel.set_feedback(
+                                    format!("Already present: [{kind}] `{pattern}`"),
+                                    true,
+                                );
+                            }
+                            Err(e) => {
+                                panel.set_feedback(format!("✗ {e}"), false);
+                            }
+                        },
+                        PermissionsAction::RemoveRule { pattern, local } => {
+                            let res = match kernel.remove_permission_rule(&pattern, local) {
+                                Ok((true, path)) => Ok((true, path)),
+                                Ok((false, _)) => kernel.remove_permission_rule(&pattern, !local),
+                                Err(e) => Err(e),
+                            };
+                            match res {
+                                Ok((true, path)) => {
+                                    panel.set_feedback(format!("✓ Removed `{pattern}`"), true);
+                                    status_note = format!("Updated {}", path.display());
+                                }
+                                Ok((false, _)) => {
+                                    panel.set_feedback(
+                                        format!("✗ Not found in permissions.yaml: `{pattern}`"),
+                                        false,
+                                    );
+                                }
+                                Err(e) => {
+                                    panel.set_feedback(format!("✗ {e}"), false);
+                                }
+                            }
+                        }
+                        PermissionsAction::Close => {
+                            active_permissions = None;
+                            let r = kernel.permission_rules();
+                            status_note = format!(
+                                "Permissions saved ({} allow / {} ask / {} deny)",
+                                r.allow.len(),
+                                r.ask.len(),
+                                r.deny.len()
+                            );
+                        }
+                    }
+                }
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
 
         // Masked API key entry mode (`/connect <api-provider>`)
         if let Some(prov) = secret_prompt_provider.clone() {
@@ -403,6 +504,7 @@ async fn tui_loop(
                             &mut history,
                             &mut queued_prompts,
                             &mut secret_prompt_provider,
+                            &mut active_permissions,
                             &file_index,
                             &repo_loc,
                             &hdr,
@@ -514,6 +616,7 @@ async fn tui_loop(
                             &mut history,
                             &mut queued_prompts,
                             &mut secret_prompt_provider,
+                            &mut active_permissions,
                             &file_index,
                             &repo_loc,
                             &hdr,
@@ -670,6 +773,7 @@ async fn process_submitted_input(
     history: &mut PromptHistory,
     queued_prompts: &mut VecDeque<String>,
     secret_prompt_provider: &mut Option<String>,
+    active_permissions: &mut Option<ActivePermissionsPanel>,
     file_index: &FileIndex,
     repo_loc: &str,
     hdr: &HeaderParts,
@@ -770,6 +874,16 @@ async fn process_submitted_input(
                     true,
                     cat_tx.clone(),
                 );
+            }
+            SlashOutcome::OpenPermissionsPanel { local } => {
+                let backend = baekji_tools::detect_sandbox_backend();
+                *active_permissions = Some(ActivePermissionsPanel::new(
+                    kernel.approval_mode(),
+                    local,
+                    backend,
+                ));
+                *status_note =
+                    "Permissions panel (←/→ Tab · ↑/↓ move · s scope · Esc close)".into();
             }
             SlashOutcome::PromptApiKey { provider } => {
                 input.clear();
@@ -968,6 +1082,7 @@ async fn run_agent_turn(
                     reason: r.reason.as_deref(),
                     suggested_prefix: r.suggested_prefix.as_deref(),
                 }),
+                permissions_panel: None,
             };
             terminal.draw(transcript, &screen)?;
 
@@ -1523,10 +1638,11 @@ fn format_ctx_badge(kernel: &AgentKernel) -> (String, bool) {
 
 #[allow(clippy::too_many_arguments)]
 fn build_idle_screen<'a>(
-    kernel: &AgentKernel,
+    kernel: &'a AgentKernel,
     input: &'a InputBuffer,
     secret_prompt_provider: Option<&'a str>,
     popup: Option<&'a CompletionPopup>,
+    active_permissions: Option<&'a ActivePermissionsPanel>,
     hdr: &HeaderParts,
     show_trace: bool,
     expand_tools: bool,
@@ -1573,6 +1689,11 @@ fn build_idle_screen<'a>(
         completion: popup,
         pending_question: None,
         pending_approval: None,
+        permissions_panel: active_permissions.map(|panel| PermissionsPanelView {
+            panel,
+            mode: kernel.approval_mode(),
+            rules: kernel.permission_rules(),
+        }),
     }
 }
 
@@ -2184,6 +2305,7 @@ mod tests {
             completion: None,
             pending_question: None,
             pending_approval: None,
+            permissions_panel: None,
         };
         draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
         let buf = terminal.backend().buffer();
@@ -2236,6 +2358,7 @@ mod tests {
             completion: None,
             pending_question: None,
             pending_approval: None,
+            permissions_panel: None,
         };
         draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
         let rendered: String = terminal
@@ -2294,6 +2417,7 @@ mod tests {
             completion: None,
             pending_question: Some(&q),
             pending_approval: None,
+            permissions_panel: None,
         };
         draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
         let rendered: String = terminal
@@ -2339,6 +2463,7 @@ mod tests {
                 reason: Some("sandbox (bwrap) blocked execution — rerun unsandboxed?"),
                 suggested_prefix: Some("git commit *"),
             }),
+            permissions_panel: None,
         };
         draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
         let rendered: String = terminal
@@ -2351,6 +2476,62 @@ mod tests {
         assert!(rendered.contains("Approval Required"));
         assert!(rendered.contains("git commit -m 'test'"));
         assert!(rendered.contains("Always allow `git commit *`"));
+    }
+
+    #[test]
+    fn renders_interactive_permissions_panel_cleanly() {
+        let backend = TestBackend::new(92, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut transcript = Transcript::default();
+        let input = InputBuffer::default();
+        let panel = ActivePermissionsPanel::new(
+            ApprovalMode::AutoEdit,
+            false,
+            baekji_tools::SandboxBackend::Bwrap,
+        );
+        let rules = baekji_core::PermissionRules {
+            allow: vec!["git commit *".into()],
+            ask: vec![],
+            deny: vec!["git push *".into()],
+        };
+        let screen = ScreenState {
+            header_model: "openai-codex/gpt-6.2-sol".into(),
+            header_thinking: "thinking: medium".into(),
+            header_thinking_supported: true,
+            header_right: "repo".into(),
+            status_left: "Permissions panel".into(),
+            status_right: "Esc close".into(),
+            status_warn: false,
+            busy: false,
+            queued_count: 0,
+            spinner_tick: 0,
+            live_headline: String::new(),
+            live_preview: &[],
+            live_tail: String::new(),
+            input: &input,
+            secret_prompt_provider: None,
+            completion: None,
+            pending_question: None,
+            pending_approval: None,
+            permissions_panel: Some(PermissionsPanelView {
+                panel: &panel,
+                mode: ApprovalMode::AutoEdit,
+                rules: &rules,
+            }),
+        };
+        draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Permissions & Sandbox"));
+        assert!(rendered.contains("Allow (1)"));
+        assert!(rendered.contains("Deny (1)"));
+        assert!(rendered.contains("auto-edit"));
+        assert!(rendered.contains("bwrap (kernel isolation ON)"));
     }
 
     #[test]

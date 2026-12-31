@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/10o0o/baekji"
 readme = "../../README.md"
 keywords = ["ai", "agent", "coding", "cli", "tui"]
 categories = ["command-line-utilities", "development-tools"]
