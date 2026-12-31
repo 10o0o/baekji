@@ -23,7 +23,7 @@ A good harness should feel like clean paper under good ink. It should boot insta
 
 ## Benchmarks
 
-All numbers below were measured on the same Linux `x86_64` host inside isolated `bwrap` + Docker cleanrooms with zero cherry-picking, 3-layer anti-reward-hacking isolation (blocking GitHub/HuggingFace/benchmark hosts during agent execution), and deterministic test oracles. Raw per-run traces, rejected experiments, and the official [Harbor](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) adapter (`1,605` cumulative cleanroom trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
+All numbers below were measured on the same Linux `x86_64` host inside isolated `bwrap` + Docker cleanrooms with zero cherry-picking, 3-layer anti-reward-hacking isolation (blocking GitHub/HuggingFace/benchmark hosts during agent execution), and deterministic test oracles, cross-checked live against official `harbor 0.32.0` (`3/3 PASS`, `100%` parity on static `musl` binary). Raw per-run traces, rejected experiments, and the official [Harbor](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) adapter (`1,612` cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ### 1. Footprint & 1-Turn Prompt Tax (4 Harnesses)
 
@@ -53,7 +53,7 @@ To avoid inflated comparisons against weak baselines, each model is benchmarked 
 | **Rust Target Validation** (`exp23`: FFI · `unsafe` · lifetimes) | `3` (`6`) | `3/3` (`100%`) | `3/3` (`100%`) | **`-56.3%`** | **`-23.0%`** | `56x` lower fixed overhead |
 | **L1 Behavioral Micro-Evals** (`k=1`, serial) | `6` (`12`) | `6/6` (`100%`) | `6/6` (`100%`) | **`-86.5%`** | **`-62.2%`** | `-26.7%` wall-clock (`95.7s` vs `130.7s`) |
 | **L3 3-Turn Evolving Session** (`--session` vs `codex exec resume`) | `3` turns (`6`) | `3/3` (`100%`) | `3/3` (`100%`) | **`-51.6%`** | **`-11.0%`** | `24.2k` vs `50.0k` T3 peak (`$0.231` vs `$0.259`)* |
-| **Extreme Unsolved-3** (`turborepo` · `gitea` · `torch-pp`) | `3` (`6`) | `0/3` (exact tie) | `0/3` (exact tie) | **`-34.1%`** | **`-27.9%`** | Identical sub-test scores (`1/3`, `2/7`, `0/1`) |
+| **Extreme DeepSeek-Failed-3** (`turborepo` · `gitea` · `torch-pp`) | `3` (`6`) | `1/3` (`33.3%`) | `1/3` (`33.3%`) | **`-36.2%`** | **`-32.5%`** | Exact tie on all sub-tests (`1/3`, `2/7`, `PASS`); `-58.2%` cost on `torch-pp` |
 
 *\*`codex exec resume` emits cumulative thread usage in `turn.completed`; comparisons use the exact final session total.*
 
@@ -63,12 +63,12 @@ To avoid inflated comparisons against weak baselines, each model is benchmarked 
 | :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: |
 | **Senior SWE-bench Full-25** (`exp30`) | Unfiltered `25/25` (`50` runs) | `8/25` (`32.0%`) | `9/25` (`36.0%`) | `1.000` | **`-12.1%`** | **`-36.9%`** | `+3.8%` |
 | **SWE-bench-Live Core-12** (`exp31a`) | Post-cutoff PRs `12/12` (`24` runs) | `4/12` (`33.3%`) | `5/12` (`41.7%`) | `1.000` | `+41.8%` | **`-2.3%`** | `+21.0%` |
-| **Terminal-Bench 2.0 Prefix-40** (`exp32`) | Unfiltered `40/88` (`80` runs, 7h cap) | `28/40` (`70.0%`) | `29/40` (`72.5%`) | `1.000` | **`-4.1%`** | **`-13.2%`** | **`-9.7%`** |
-| **Combined Unfiltered Full-Split** | **`77` tasks (`154` sealed runs)** | **`40/77` (`51.9%`)** | **`43/77` (`55.8%`)** | **All `1.000`** | **`-5.3%`** | **`-26.9%`** | `+1.7%` |
-| **L1 Repeated Reliability (`k=3`)** (`exp31b`) | `6` scenarios × 3 (`36` runs) | **`18/18` (`pass^3 100%`)** | `13/18` (`4` HTTP 429 crashes) | — | — | **`-59.1%`** | — |
+| **Terminal-Bench 2.0 Prefix-40** (`exp32`) | Unfiltered `40/88` (`80` runs, 7h cap) | **`29/40` (`72.5%`)** | `29/40` (`72.5%`) | `1.000` | `+0.8%` | **`-8.7%`** | **`-4.0%`** |
+| **Combined Unfiltered Full-Split** | **`77` tasks (`154` sealed runs)** | **`41/77` (`53.2%`)** | **`43/77` (`55.8%`)** | **All `1.000`** | **`-3.4%`** | **`-25.9%`** | `+3.4%` |
+| **L1 Repeated Reliability (`k=3`)** (`exp31b`) | `6` scenarios × 3 (`36` runs) | **`18/18` (`pass^3 100%`)** | `13/18` (`5` HTTP 429 aborts) | — | — | **`-59.1%`** | — |
 | **L3 3-Turn Evolving Session** (`exp29`) | `3` turns (`6` runs) | `3/3` (`100%`) | `3/3` (`100%`) | — | **`-31.3%`** | **`-35.5%`** | **`-37.0%`** |
 
-**Honest trade-off note:** Across the 77 unfiltered public tasks, `baekji` matches DeepSeek's 824-package first-party harness within statistical noise (`p = 1.000` on every suite) while cutting peak context by `26.9%` and total runtime by `5.3%`. On all four `Senior SWE-bench` tasks where `dsh` passed alone, `baekji` hit its default `--max-steps 120` limit while keeping context around `105k` (vs. `dsh`'s `179k–217k`), pointing to a clear knob (`--max-steps`) for deep monorepo investigations.
+**Honest trade-off note:** Across the 77 unfiltered public tasks, `baekji` matches DeepSeek's 824-package first-party harness within statistical noise (`p = 1.000` on every suite, exact `29/40` tie on `Terminal-Bench 2.0`) while cutting peak context by `25.9%` and total runtime by `3.4%`. On all four `Senior SWE-bench` tasks where `dsh` passed alone, `baekji` hit its default `--max-steps 120` limit while keeping context around `105k` (vs. `dsh`'s `179k–217k`), pointing to a clear knob (`--max-steps`) for deep monorepo investigations. In `exp31b`, all five `dsh` failures were `HTTP 429` rate-limit early aborts (`4` at step 1, `1` at step 3), whereas `baekji`'s built-in exponential backoff recovered `18/18`.
 
 These empirical findings align with UC Berkeley's *HarnessTax* (`arXiv:2612.05657`) thesis: heavy prompt/tool layers and multi-agent coordination often add `2–5x` fixed overhead without reliably lifting solve rates. Full raw traces, aborted/rejected feature ablations (`ShadowVerifier`, sub-15s async detach, automatic `/plan`, local `codemode`), and third-party Harbor reproduction scripts live in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
