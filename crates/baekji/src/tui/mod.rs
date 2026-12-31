@@ -166,6 +166,7 @@ async fn tui_loop(
     let mut last_tool_card: Option<LastToolCard> = None;
     let mut pending_images: Vec<PendingImage> = Vec::new();
     let mut last_empty_esc: Option<Instant> = None;
+    let mut last_empty_ctrl_c: Option<Instant> = None;
     let mut last_assistant_text = String::new();
     let mut status_note = if kernel.is_provider_configured() {
         "Ready".to_string()
@@ -259,6 +260,16 @@ async fn tui_loop(
             dirty = false;
         }
 
+        let hint_deadline = match (
+            last_empty_ctrl_c.map(|t| t + Duration::from_millis(1500)),
+            last_empty_esc.map(|t| t + Duration::from_millis(700)),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
         let ev = tokio::select! {
             Some((updated_cat, count, manual)) = cat_rx.recv() => {
                 catalog = updated_cat;
@@ -296,6 +307,26 @@ async fn tui_loop(
                 }
             }, if resize_debounce.is_some() => {
                 resize_debounce = None;
+                dirty = true;
+                continue;
+            }
+            () = async {
+                if let Some(deadline) = hint_deadline {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+            }, if hint_deadline.is_some() => {
+                if last_empty_ctrl_c.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)) {
+                    last_empty_ctrl_c = None;
+                    if status_note.starts_with("Press Ctrl+C again") {
+                        status_note = "Ready".into();
+                    }
+                }
+                if last_empty_esc.is_some_and(|t| t.elapsed() >= Duration::from_millis(700)) {
+                    last_empty_esc = None;
+                    if status_note.starts_with("Press Esc again") {
+                        status_note = "Ready".into();
+                    }
+                }
                 dirty = true;
                 continue;
             }
@@ -546,10 +577,30 @@ async fn tui_loop(
                 match handle_idle_key(&mut input, &mut history, key) {
                     IdleAction::Continue => {
                         last_empty_esc = None;
+                        last_empty_ctrl_c = None;
                         popup =
                             compute_completion(&input, kernel, auth_store, &catalog, &file_index);
                     }
+                    IdleAction::CtrlC => {
+                        last_empty_esc = None;
+                        popup = None;
+                        if !input.is_empty() {
+                            input.clear();
+                            history.reset_nav();
+                            pending_images.clear();
+                            last_empty_ctrl_c = None;
+                            status_note = "Cleared input (press Ctrl+C twice to exit)".into();
+                        } else if last_empty_ctrl_c
+                            .is_some_and(|t| t.elapsed() <= Duration::from_millis(1500))
+                        {
+                            break;
+                        } else {
+                            last_empty_ctrl_c = Some(Instant::now());
+                            status_note = "Press Ctrl+C again to exit (or Ctrl+D)".into();
+                        }
+                    }
                     IdleAction::EscEmpty => {
+                        last_empty_ctrl_c = None;
                         let is_double = last_empty_esc
                             .is_some_and(|t| t.elapsed() <= Duration::from_millis(700));
                         if is_double {
@@ -570,11 +621,13 @@ async fn tui_loop(
                     }
                     IdleAction::CycleThinking => {
                         last_empty_esc = None;
+                        last_empty_ctrl_c = None;
                         popup = None;
                         status_note = cycle_thinking_level(kernel, &catalog);
                     }
                     IdleAction::ToggleTrace => {
                         last_empty_esc = None;
+                        last_empty_ctrl_c = None;
                         show_trace = !show_trace;
                         status_note = if show_trace {
                             "Thinking trace: ON".into()
@@ -584,6 +637,7 @@ async fn tui_loop(
                     }
                     IdleAction::ToggleToolExpand => {
                         last_empty_esc = None;
+                        last_empty_ctrl_c = None;
                         expand_tools = !expand_tools;
                         if expand_tools
                             && let Some(card) = &last_tool_card
@@ -608,10 +662,12 @@ async fn tui_loop(
                     }
                     IdleAction::PasteClipboardImage => {
                         last_empty_esc = None;
+                        last_empty_ctrl_c = None;
                         status_note = attach_clipboard_image(&mut input, &mut pending_images);
                     }
                     IdleAction::ClearScreen => {
                         last_empty_esc = None;
+                        last_empty_ctrl_c = None;
                         terminal.clear_all(&mut transcript)?;
                         push_welcome_card(&mut transcript, kernel, auth_store, &catalog, &repo_loc);
                         status_note = "Cleared viewport".into();
@@ -619,6 +675,7 @@ async fn tui_loop(
                     IdleAction::Quit => break,
                     IdleAction::Submit(text) => {
                         last_empty_esc = None;
+                        last_empty_ctrl_c = None;
                         popup = None;
                         if process_submitted_input(
                             terminal,
@@ -2063,6 +2120,7 @@ if ($img -ne $null) {
 
 enum IdleAction {
     Continue,
+    CtrlC,
     EscEmpty,
     CycleThinking,
     ToggleTrace,
@@ -2080,7 +2138,7 @@ fn handle_idle_key(
 ) -> IdleAction {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
-            KeyCode::Char('c') => return IdleAction::Quit,
+            KeyCode::Char('c') => return IdleAction::CtrlC,
             KeyCode::Char('d') if input.is_empty() => return IdleAction::Quit,
             KeyCode::Char('t') => return IdleAction::ToggleTrace,
             KeyCode::Char('o') => return IdleAction::ToggleToolExpand,
