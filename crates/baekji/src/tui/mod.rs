@@ -758,9 +758,7 @@ fn build_header_parts(kernel: &AgentKernel, catalog: &ModelCatalog, repo_loc: &s
         (format!("thinking: {lvl}"), true)
     };
     let profile = kernel.route().profile_name.as_str();
-    let right = if kernel.route().used_peak_window {
-        format!("{repo_loc} · {profile} [PEAK]")
-    } else if matches!(profile, "default" | "canonical") {
+    let right = if matches!(profile, "default" | "canonical") {
         repo_loc.to_string()
     } else {
         format!("{repo_loc} · {profile}")

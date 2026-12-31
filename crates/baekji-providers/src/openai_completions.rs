@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// OpenAI Chat Completions SSE adapter for `OpenCode Go` (`deepseek-v4.1-flash`, `glm-5.3*`, `kimi-k3*`)
-/// and local OpenAI-compatible servers (`PolyStrata Qwen4`).
+/// OpenAI Chat Completions SSE adapter for OpenAI-compatible gateways and local servers
+/// (`llama.cpp`, `vLLM`, `Ollama`).
 pub struct OpenAiCompletionsProvider {
     provider_id: String,
     base_url: String,

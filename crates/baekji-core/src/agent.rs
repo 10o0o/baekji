@@ -5,7 +5,6 @@ use crate::compaction::{estimate_messages_tokens, plan_compaction};
 use crate::hooks::HookRunner;
 use crate::prompt::build_system_prompt;
 use crate::question::{UserQuestionRequest, ask_user_tool_definition};
-use crate::shadow_verify::ShadowVerifier;
 use crate::skills::SkillIndex;
 use anyhow::{Context, Result};
 use baekji_protocol::{
@@ -88,7 +87,6 @@ pub struct AgentKernel {
     cache_meter: CacheMeter,
     pub(crate) verify_state: VerifyState,
     pub(crate) async_bash: AsyncBashManager,
-    pub(crate) shadow_verifier: ShadowVerifier,
     pub(crate) approval_gate: ApprovalGate,
     pub(crate) question_tx: Option<mpsc::UnboundedSender<UserQuestionRequest>>,
     pub(crate) checkpoints: CheckpointStack,
@@ -193,7 +191,6 @@ impl AgentKernel {
         let tools = unified_tool_definitions(cfg.bash_timeout_sec, async_floor);
         let skills = SkillIndex::discover(&cwd);
         let async_bash = AsyncBashManager::new(cfg.async_bash.detach_floor_ms);
-        let shadow_verifier = ShadowVerifier::new(cfg.shadow_verify.enabled);
         let approval_gate = ApprovalGate::new(cfg.sandbox.approval_mode).with_workspace_rules(&cwd);
         let hook_runner = HookRunner::new(cfg.hooks.clone());
 
@@ -212,7 +209,6 @@ impl AgentKernel {
             cache_meter: CacheMeter::default(),
             verify_state: VerifyState::default(),
             async_bash,
-            shadow_verifier,
             approval_gate,
             question_tx: None,
             checkpoints: CheckpointStack::default(),
@@ -251,7 +247,6 @@ impl AgentKernel {
         push_unique(&active);
         if let Ok(entry) = self.router.profiles_config().get(&self.route.profile_name) {
             push_unique(&entry.worker_default);
-            push_unique(&entry.peak_worker);
             push_unique(&entry.frontier_default);
             for f in &entry.fallback_chain {
                 push_unique(f);
@@ -285,11 +280,7 @@ impl AgentKernel {
     }
 
     pub fn telemetry(&self) -> KernelTelemetry {
-        let mut t = self.telemetry.clone();
-        let (launches, hits) = self.shadow_verifier.stats();
-        t.shadow_launches = launches;
-        t.shadow_coalesce_hits = hits;
-        t
+        self.telemetry.clone()
     }
 
     pub fn config(&self) -> &HarnessConfig {
@@ -496,7 +487,6 @@ impl AgentKernel {
     }
 
     pub async fn shutdown(&mut self) {
-        self.shadow_verifier.cancel_current().await;
         self.checkpoints.commit_turn();
         self.async_bash.kill_all().await;
         self.provider.close().await;
@@ -717,17 +707,15 @@ impl AgentKernel {
             }
         }
 
-        self.shadow_verifier.cancel_current().await;
         self.checkpoints.commit_turn();
 
         if let Some(ref jtx) = json_tx {
-            let (shadow_launches, shadow_coalesce_hits) = self.shadow_verifier.stats();
             let _ = jtx.send(JsonStreamEvent::AgentEnd {
                 steps: self.telemetry.steps,
                 stop_reason: last_stop,
                 usage: run_usage.clone(),
-                shadow_launches,
-                shadow_coalesce_hits,
+                shadow_launches: 0,
+                shadow_coalesce_hits: 0,
             });
         }
 
@@ -1278,14 +1266,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kernel_end_barrier_joins_detached_bash_and_shadow_coalesces() {
+    async fn kernel_end_barrier_joins_detached_bash() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("app.py"), "x = 1\n").unwrap();
 
         let mut cfg = HarnessConfig::default();
         cfg.async_bash.enabled = true;
         cfg.async_bash.detach_floor_ms = 120;
-        cfg.shadow_verify.enabled = true;
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let profiles = ProfilesConfig::load(root.join("examples/profiles.yaml")).unwrap();
@@ -1391,8 +1378,6 @@ mod tests {
         assert_eq!(report.final_text, "All done!");
         assert_eq!(report.telemetry.async_detaches, 1);
         assert_eq!(report.telemetry.async_barrier_joins, 1);
-        assert_eq!(report.telemetry.shadow_launches, 1);
-        assert_eq!(report.telemetry.shadow_coalesce_hits, 1);
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("app.py")).unwrap(),
             "x = 2\n"

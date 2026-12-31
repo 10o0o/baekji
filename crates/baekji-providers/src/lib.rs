@@ -14,5 +14,5 @@ pub use auth::{
 pub use evaluator::NativeProviderEvaluator;
 pub use openai_completions::OpenAiCompletionsProvider;
 pub use openai_responses::OpenAiResponsesProvider;
-pub use router::{ResolvedRoute, SubscriptionRouter, is_in_peak_window};
+pub use router::{ResolvedRoute, SubscriptionRouter};
 pub use traits::{DelegatedEvaluator, NativeProvider, ProviderError, TurnRequest};

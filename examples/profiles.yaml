@@ -3,16 +3,14 @@ profiles:
   default:
     description: "Default single-provider setup (customize or switch live via /model)"
     worker_default: "openai/gpt-4.1"
-    peak_worker: "openai/gpt-4.1"
     frontier_default: "anthropic/claude-sonnet-4-6"
     fallback_chain:
       - "openai/gpt-4.1"
       - "anthropic/claude-sonnet-4-6"
 
   multi:
-    description: "Multi-provider routing with peak-window switching and 429 quota fallback"
+    description: "Multi-provider routing with HTTP 429 quota fallback"
     worker_default: "opencode-go/deepseek-v4.1-flash#high"
-    peak_worker: "vercel/deepseek/deepseek-v4.1-flash-1214#high"
     frontier_default: "openai-codex/gpt-6.2-sol#medium"
     fallback_chain:
       - "opencode-go/deepseek-v4.1-flash#high"
@@ -22,7 +20,6 @@ profiles:
   local:
     description: "Local OpenAI-compatible server (BAEKJI_LOCAL_BASE_URL, default http://127.0.0.1:8080/v1)"
     worker_default: "local/qwen-coder#medium"
-    peak_worker: "local/qwen-coder#medium"
     frontier_default: ""
     fallback_chain:
       - "local/qwen-coder#medium"

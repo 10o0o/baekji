@@ -6,9 +6,8 @@ pub mod usage;
 
 pub use config::{
     ApprovalMode, AsyncBashConfig, CatalogConfig, ContextConfig, HarnessConfig, HookRule,
-    HooksConfig, ModelRef, OAuthConfig, OutputSlicerConfig, PeakRoutingConfig, ProfileEntry,
-    ProfilesConfig, SandboxConfig, ShadowVerifyConfig, ThinkingLevel, TransportMode,
-    UserPreferences,
+    HooksConfig, ModelRef, OAuthConfig, OutputSlicerConfig, ProfileEntry, ProfilesConfig,
+    SandboxConfig, ThinkingLevel, TransportMode, UserPreferences,
 };
 pub use events::{EvalStreamEvent, EvalVerdict, JsonStreamEvent, StreamDelta};
 pub use messages::{

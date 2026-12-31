@@ -6,7 +6,7 @@ use baekji_protocol::{
     ApprovalMode, EvalStreamEvent, HarnessConfig, HooksConfig, JsonStreamEvent, ProfilesConfig,
     StreamDelta, TransportMode, UserPreferences,
 };
-use baekji_providers::{AuthStore, OpenAiPkceClient, SubscriptionRouter, is_in_peak_window};
+use baekji_providers::{AuthStore, OpenAiPkceClient, SubscriptionRouter};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -140,7 +140,7 @@ enum Commands {
         #[arg(long = "device-code")]
         device_code: bool,
     },
-    /// Inspect configured profiles and active KST peak routing status.
+    /// Inspect configured profiles.
     Profiles,
     /// Check config schema, auth presence (variable names only, zero secret output), and external CLIs.
     Doctor,
@@ -185,9 +185,7 @@ fn load_configs(cli: &Cli, cwd: &Path) -> Result<(HarnessConfig, ProfilesConfig)
     if cli.no_async_bash {
         h.async_bash.enabled = false;
     }
-    if cli.no_shadow_verify {
-        h.shadow_verify.enabled = false;
-    }
+    let _ = cli.no_shadow_verify;
 
     // Opt-in shell hooks from user global (`~/.config/baekji/hooks.yaml`, fallback `agent-harness`)
     // and workspace-local (`.baekji/hooks.yaml`, fallback `.ah/hooks.yaml`). Zero overhead when absent.
@@ -479,17 +477,7 @@ async fn run_login(
 }
 
 fn run_profiles(h: &HarnessConfig, p: &ProfilesConfig) -> Result<()> {
-    let peak = is_in_peak_window(&h.peak_routing, chrono::Utc::now());
-    println!(
-        "Default profile: {} | Peak window ({}): {}",
-        h.default_profile,
-        h.peak_routing.timezone,
-        if peak {
-            "ACTIVE (Go -> Vercel)"
-        } else {
-            "off-peak"
-        }
-    );
+    println!("Default profile: {}", h.default_profile);
     for (name, entry) in &p.profiles {
         let frontier_label = if entry.frontier_default.trim().is_empty() {
             "(none)"
@@ -497,8 +485,8 @@ fn run_profiles(h: &HarnessConfig, p: &ProfilesConfig) -> Result<()> {
             entry.frontier_default.as_str()
         };
         println!(
-            "- {name:14} worker={} | peak={} | frontier={}",
-            entry.worker_default, entry.peak_worker, frontier_label,
+            "- {name:14} worker={} | frontier={}",
+            entry.worker_default, frontier_label,
         );
     }
     Ok(())

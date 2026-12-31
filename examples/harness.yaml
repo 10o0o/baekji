@@ -5,8 +5,6 @@ bash_timeout_sec: 120
 async_bash:
   enabled: true
   detach_floor_ms: 15000
-shadow_verify:
-  enabled: false
 output_slicer:
   max_lines: 200
   max_bytes: 24576
@@ -21,12 +19,6 @@ context:
   enable_fatal_syntax_check: true
   reserve_tokens: 24576
   auto_compact_cap_tokens: 240000
-peak_routing:
-  enabled: false
-  timezone: "Asia/Seoul"
-  weekday_windows:
-    - "10:00-13:00"
-    - "15:00-19:00"
 sandbox:
   enable_landlock: false
   approval_mode: "auto-edit"

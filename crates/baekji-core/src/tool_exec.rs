@@ -308,17 +308,6 @@ impl AgentKernel {
                     self.verify_state.had_code_edit = true;
                     self.verify_state.unverified_edits += 1;
                     self.verify_state.edit_seq += 1;
-
-                    let shadow_opts = BashOptions {
-                        cwd: self.cwd.clone(),
-                        timeout_sec: self.cfg.bash_timeout_sec,
-                        slicer: self.cfg.output_slicer.clone(),
-                        log_dir: None,
-                        sandbox: BashSandboxMode::Off,
-                    };
-                    self.shadow_verifier
-                        .on_code_edit(self.verify_state.edit_seq, shadow_opts)
-                        .await;
                 }
                 let (hook_notes, hooks_ran) = self
                     .hook_runner
@@ -414,26 +403,6 @@ impl AgentKernel {
 
         let started_edit_seq = self.verify_state.edit_seq;
 
-        if let Some(shadow_res) = self
-            .shadow_verifier
-            .try_coalesce(command, started_edit_seq)
-            .await
-        {
-            self.shadow_verifier.observe_bash_command(command).await;
-            self.update_verify_from_bash(&shadow_res, started_edit_seq);
-            return ok_tool_result(
-                tc,
-                shadow_res.format_tool_output(),
-                Some(json!({
-                    "exitCode": shadow_res.exit_code,
-                    "timedOut": shadow_res.timed_out,
-                    "truncated": shadow_res.truncated,
-                    "shadowCoalesced": true,
-                })),
-            );
-        }
-
-        self.shadow_verifier.observe_bash_command(command).await;
         let opts = BashOptions {
             cwd: self.cwd.clone(),
             timeout_sec,

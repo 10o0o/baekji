@@ -124,13 +124,6 @@ impl Default for AsyncBashConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShadowVerifyConfig {
-    #[serde(default)]
-    pub enabled: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputSlicerConfig {
@@ -218,27 +211,6 @@ impl Default for ContextConfig {
             enable_fatal_syntax_check: true,
             reserve_tokens: default_reserve_tokens(),
             auto_compact_cap_tokens: default_auto_compact_cap_tokens(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeakRoutingConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_timezone")]
-    pub timezone: String,
-    #[serde(default = "default_weekday_windows")]
-    pub weekday_windows: Vec<String>,
-}
-
-impl Default for PeakRoutingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            timezone: default_timezone(),
-            weekday_windows: default_weekday_windows(),
         }
     }
 }
@@ -401,14 +373,16 @@ pub struct HarnessConfig {
     pub bash_timeout_sec: u64,
     #[serde(default)]
     pub async_bash: AsyncBashConfig,
-    #[serde(default)]
-    pub shadow_verify: ShadowVerifyConfig,
+    /// Legacy optional field kept ignored for backwards compatibility with existing YAML configs.
+    #[serde(default, skip_serializing)]
+    pub shadow_verify: Option<serde_yaml::Value>,
     #[serde(default)]
     pub output_slicer: OutputSlicerConfig,
     #[serde(default)]
     pub context: ContextConfig,
-    #[serde(default)]
-    pub peak_routing: PeakRoutingConfig,
+    /// Legacy optional field kept ignored for backwards compatibility with existing YAML configs.
+    #[serde(default, skip_serializing)]
+    pub peak_routing: Option<serde_yaml::Value>,
     #[serde(default)]
     pub oauth: OAuthConfig,
     #[serde(default)]
@@ -427,10 +401,10 @@ impl Default for HarnessConfig {
             transport: TransportMode::Auto,
             bash_timeout_sec: default_bash_timeout_sec(),
             async_bash: AsyncBashConfig::default(),
-            shadow_verify: ShadowVerifyConfig::default(),
+            shadow_verify: None,
             output_slicer: OutputSlicerConfig::default(),
             context: ContextConfig::default(),
-            peak_routing: PeakRoutingConfig::default(),
+            peak_routing: None,
             oauth: OAuthConfig::default(),
             sandbox: SandboxConfig::default(),
             catalog: CatalogConfig::default(),
@@ -475,6 +449,8 @@ impl HarnessConfig {
 pub struct ProfileEntry {
     pub description: String,
     pub worker_default: String,
+    /// Legacy optional field kept ignored for backwards compatibility with existing profiles.yaml files.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub peak_worker: String,
     #[serde(default)]
     pub frontier_default: String,
@@ -503,7 +479,7 @@ impl Default for ProfilesConfig {
             ProfileEntry {
                 description: "Default neutral multi-provider profile".to_string(),
                 worker_default: "openai-codex/gpt-6.2-sol#medium".to_string(),
-                peak_worker: "openai-codex/gpt-6.2-sol#medium".to_string(),
+                peak_worker: String::new(),
                 frontier_default: "openai-codex/gpt-6.3-astra#medium".to_string(),
                 evaluator_cmd: String::new(),
                 evaluator_model: String::new(),
@@ -589,8 +565,10 @@ impl ProfilesConfig {
         for (name, p) in &cfg.profiles {
             ModelRef::parse(&p.worker_default)
                 .with_context(|| format!("profile '{name}' invalid worker_default"))?;
-            ModelRef::parse(&p.peak_worker)
-                .with_context(|| format!("profile '{name}' invalid peak_worker"))?;
+            if !p.peak_worker.trim().is_empty() {
+                ModelRef::parse(&p.peak_worker)
+                    .with_context(|| format!("profile '{name}' invalid peak_worker"))?;
+            }
             if !p.frontier_default.trim().is_empty() {
                 ModelRef::parse(&p.frontier_default)
                     .with_context(|| format!("profile '{name}' invalid frontier_default"))?;
@@ -642,12 +620,6 @@ fn default_reserve_tokens() -> usize {
 }
 fn default_auto_compact_cap_tokens() -> usize {
     240_000
-}
-fn default_timezone() -> String {
-    "Asia/Seoul".to_string()
-}
-fn default_weekday_windows() -> Vec<String> {
-    vec!["10:00-13:00".to_string(), "15:00-19:00".to_string()]
 }
 fn default_openai_client_id() -> String {
     "app_EMoamEEZ73f0CkXaXp7hrann".to_string()
@@ -729,7 +701,7 @@ mod tests {
     fn default_configs_boot_without_yaml_and_preferences_roundtrip() {
         let h = HarnessConfig::default();
         assert_eq!(h.default_profile, "default");
-        assert!(!h.peak_routing.enabled);
+        assert!(h.peak_routing.is_none());
         let p = ProfilesConfig::default();
         assert!(p.get(&h.default_profile).is_ok());
 
