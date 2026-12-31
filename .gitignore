@@ -7,5 +7,6 @@
 .DS_Store
 .scratch/
 .oss-style.md
+docs/logs/
 *.swp
 *.swo
