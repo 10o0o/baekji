@@ -10,6 +10,8 @@
 > **Simple is best.**
 > A blank-sheet Rust coding agent with four core tools, a sub-1k-token prompt, and zero runtime bloat.
 
+[Quick Start](#quick-start) · [Why baekji?](#why-baekji) · [Benchmarks](#benchmarks) · [Providers](#connecting-providers) · [Commands](#everyday-commands-and-shortcuts) · [Config](#optional-configuration) · [Architecture](https://github.com/10o0o/baekji/blob/main/docs/architecture.md)
+
 ![baekji interactive TUI demo](https://raw.githubusercontent.com/10o0o/baekji/main/docs/assets/demo.gif)
 
 ---
