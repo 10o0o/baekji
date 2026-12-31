@@ -98,7 +98,7 @@ Most coding agents keep adding layers: longer system prompts, dozens of overlapp
 
 ## Benchmarks
 
-Every number below was measured on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms. Network access to GitHub, HuggingFace, and benchmark hosts was blocked during runs, and every task used deterministic test oracles. Live cross-checks against official Harbor 0.32.0 passed 3/3 with 100% parity on the static `musl` binary. Full run logs, excluded experiments, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,612 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
+Every number below was measured on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms. Network access to GitHub, HuggingFace, and benchmark hosts was blocked during runs, and every task used deterministic test oracles. Live cross-checks against official Harbor 0.32.0 passed 3/3 with 100% parity on the static `musl` binary. Full run logs, excluded experiments, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,694 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ### 1. Footprint and 1-Turn Prompt Overhead (4 Harnesses)
 
@@ -132,22 +132,24 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 
 *\*`codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total.*
 
-#### DeepSeek V4.1 Flash (high reasoning): baekji vs. Official `@deepseek-ai/dsh` 0.4.0-rc.2
+#### DeepSeek V4.1 Flash (high reasoning): baekji 0.0.4 vs. Official `@deepseek-ai/dsh` 0.4.0-rc.2
 
-| Suite | Scope | baekji Pass | Official dsh Pass | McNemar p | Wall-Clock Delta | Peak Context Delta | Cost Delta |
+| Suite | Scope | baekji 0.0.4 Pass | Official dsh Pass | McNemar p | Wall-Clock Delta | Peak Context Delta | Cost Delta |
 | :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: |
-| Senior SWE-bench Full-25 | Unfiltered 25/25 (50 runs) | 8/25 (32.0%) | 9/25 (36.0%) | 1.000 | **-12.1%** | **-36.9%** | +3.8% |
-| SWE-bench-Live Core-12 | Post-cutoff PRs 12/12 (24 runs) | 4/12 (33.3%) | 5/12 (41.7%) | 1.000 | +41.8% | **-2.3%** | +21.0% |
-| Terminal-Bench 2.0 Prefix-40 | Unfiltered 40/88 (80 runs, 7h cap) | **29/40 (72.5%)** | 29/40 (72.5%) | 1.000 | +0.8% | **-8.7%** | **-4.0%** |
-| **Combined Unfiltered Full-Split** | **77 tasks (154 sealed runs)** | **41/77 (53.2%)** | **43/77 (55.8%)** | **All 1.000** | **-3.4%** | **-25.9%** | +3.4% |
+| Senior SWE-bench Full-25 | Unfiltered 25/25 (50 runs) | **11/25 (44.0%)** | 9/25 (36.0%) | 0.625 | +13.8% | **-14.8%** | **-39.7%** |
+| SWE-bench-Live Core-12 | Post-cutoff PRs 12/12 (24 runs) | **6/12 (50.0%)** | 5/12 (41.7%) | 1.000 | +15.9% | **-11.8%** | **-53.6%*** |
+| Terminal-Bench 2.0 Prefix-40 | Unfiltered 40/88 (80 runs, 600s cap) | 27/40 (67.5%) | **29/40 (72.5%)** | 0.727 | +36.0% | **-13.6%** | **-28.3%** |
+| **Combined Unfiltered Full-Split** | **77 tasks (154 sealed runs)** | **44/77 (57.1%)** | **43/77 (55.8%)** | **1.000** | +22.6% | **-14.2%** | **-38.1%** |
 | L1 Repeated Reliability (k=3) | 6 scenarios x 3 (36 runs) | **18/18 (100%)** | 13/18 (5 HTTP 429 aborts) | - | - | **-59.1%** | - |
 | L3 3-Turn Evolving Session | 3 turns (6 runs) | 3/3 (100%) | 3/3 (100%) | - | **-31.3%** | **-35.5%** | **-37.0%** |
 
+*\*Provider routing matched 73/77 tasks (100% on Senior SWE-bench and Terminal-Bench 2.0; -36.3% cost across those 65 strictly matched tasks). Four SWE-bench-Live tasks fell back from Vercel to OpenCode Go after a transient transport error.*
+
 ### Trade-Offs and Limitations
 
-Across the 77 unfiltered public tasks, `baekji` matches DeepSeek's 824-package official harness within statistical noise (McNemar p = 1.000 on every suite, exact 29/40 tie on Terminal-Bench 2.0). At the same time, it reduces peak context by 25.9% and total runtime by 3.4%.
+Across the 77 unfiltered public tasks, a single frozen `baekji` 0.0.4 binary matches DeepSeek's 824-package official harness within statistical noise (44/77 vs 43/77, pooled McNemar p = 1.000). At the same time, it cuts average peak context by 14.2% (capped near 240k tokens via `auto_compact_cap_tokens`) and total cost by 38.1% (-36.3% on the 65 strictly provider-matched tasks).
 
-On all four Senior SWE-bench tasks where `dsh` passed alone, `baekji` reached its default `--max-steps 120` limit while keeping context near 105k (compared to 179k–217k on `dsh`). Raising `--max-steps` gives deep monorepo investigations room to finish. In the k=3 reliability suite, all five `dsh` failures were HTTP 429 rate-limit early aborts (4 at step 1, 1 at step 3), whereas `baekji` recovered 18/18 with built-in exponential backoff.
+The main trade-off is wall-clock time (+22.6% pooled). Allowing deeper monorepo runs up to `--max-steps 200` lifted Senior SWE-bench from 8/25 to 11/25 at +13.8% runtime, while running 6 parallel Docker lanes caused 600s timeouts on several CPU-heavy Terminal-Bench 2.0 builds (27/40 vs 29/40, compared with a 29/40 tie under 2-lane load in `0.0.1`). In the k=3 reliability suite, all five `dsh` failures were HTTP 429 rate-limit early aborts (4 at step 1, 1 at step 3), whereas `baekji` recovered 18/18 with built-in exponential backoff.
 
 These results align with UC Berkeley's [HarnessTax paper](https://arxiv.org/abs/2612.05657): heavy prompt layers, tool bloat, and multi-agent coordination often add 2–5x fixed overhead without reliably lifting solve rates. Full run logs, excluded feature ablations (background auto-verify, sub-15s async detach, automatic `/plan`, local code-execution mode), and third-party Harbor reproduction scripts are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
