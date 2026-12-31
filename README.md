@@ -1,9 +1,75 @@
 # baekji (백지)
 
+[![CI](https://github.com/10o0o/baekji/actions/workflows/ci.yml/badge.svg)](https://github.com/10o0o/baekji/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/baekji.svg)](https://crates.io/crates/baekji)
+[![GitHub Release](https://img.shields.io/github/v/release/10o0o/baekji)](https://github.com/10o0o/baekji/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/10o0o/baekji/blob/main/LICENSE)
+
+**English** · **[한국어 문서 (Korean)](https://github.com/10o0o/baekji/blob/main/README.ko.md)**
+
 > **Simple is best.**
 > A blank-sheet coding agent written in Rust — four tools, `< 1k`-token prompt, zero bloat.
 
-[한국어 (Korean)](README.ko.md)
+---
+
+## Quick Start
+
+### 1. Install
+
+**Homebrew (macOS & Linux)**
+
+```bash
+brew install 10o0o/tap/baekji
+```
+
+**Cargo (`crates.io`)**
+
+```bash
+cargo install baekji
+```
+
+**Prebuilt Binaries ([GitHub Releases](https://github.com/10o0o/baekji/releases/latest))**
+
+Ready-to-run tarballs with `.sha256` checksums are published for `macos-arm64`, `macos-x86_64`, `linux-x86_64`, and static `linux-x86_64-musl`:
+
+```bash
+# Example: Linux x86_64 static musl binary
+curl -fsSL https://github.com/10o0o/baekji/releases/latest/download/baekji-linux-x86_64-musl.tar.gz \
+  | tar -xz -C ~/.local/bin baekji
+```
+
+<details>
+<summary>Build from source or add the optional 3-letter bkj shortcut</summary>
+
+```bash
+git clone https://github.com/10o0o/baekji.git
+cd baekji
+cargo build --release --bin baekji
+ln -sfn "$PWD/target/release/baekji" ~/.local/bin/baekji
+```
+
+Optional 3-letter shortcut (`bkj`):
+
+```bash
+# Shell alias (works with Homebrew / Cargo / binary installs)
+alias bkj='baekji'
+
+# Or symlink directly
+ln -sfn "$(command -v baekji)" ~/.local/bin/bkj
+```
+
+</details>
+
+### 2. Run
+
+No config file is required — launch `baekji` inside any project and run `/connect`:
+
+```bash
+baekji            # Launch interactive TUI
+baekji -c         # Continue the latest session for this repository
+baekji -p "..."   # Headless single-shot run (--mode json supported)
+baekji doctor     # Check config, connected providers, OS sandbox, and local tools
+```
 
 ---
 
@@ -18,7 +84,7 @@ A good harness should feel like clean paper under good ink. It should boot insta
 
 - **Four tools, done right:** `read` (with duplicate-read guard and symbol outline), in-process `grep` (`ripgrep`), stateless `bash` (instant `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, Pass-Quiet test log slicing), and 4-pass fuzzy `apply_patch`.
 - **Direct native wires:** Talks straight to OpenAI Responses (WebSocket + SSE fallback + Codex Lark Grammar), OpenAI Chat Completions (`reasoning_content` preserved), and Anthropic Messages (prompt-cache breakpoints) — no heavy wrapper runtime in between.
-- **Built for real terminal work:** Inline-viewport TUI with native terminal scrollback + drag-to-copy always active, smooth streaming Markdown with live column-aligned tables, structured `ask_user` interactive prompts (TUI-only), inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), OS-sandboxed `auto-edit` approvals, `/undo` & `/rewind`, branching `.jsonl` sessions, and opt-in zero-token shell hooks.
+- **Built for real terminal work:** Bottom-anchored inline TUI with native terminal scrollback and drag-to-copy always active, smooth streaming Markdown with live column-aligned tables, structured `ask_user` interactive prompts (TUI-only), inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), OS-sandboxed `auto-edit` approvals, `/undo` & `/rewind`, branching `.jsonl` sessions, and opt-in zero-token shell hooks.
 - **Deliberately left out:** No sprawling plugin runtime, no 15k-token prompt tax, no Node.js or Python dependency, and no reading tokens from other tools' config directories.
 
 ## Benchmarks
@@ -29,7 +95,7 @@ All numbers below were measured on the same Linux `x86_64` host inside isolated 
 
 Measured via `bench/run_footprint_bench.py` (`--version` 15-run median, `/usr/bin/time -f "%M"` cold peak RSS, and minimal 1-turn input tokens for `"Reply with ONLY OK. Do not run any tools."` in an empty Git repo):
 
-![4-Way Harness Footprint and 1-Turn Prompt Tax](docs/assets/footprint-prompt-tax.svg)
+![4-Way Harness Footprint and 1-Turn Prompt Tax](https://raw.githubusercontent.com/10o0o/baekji/main/docs/assets/footprint-prompt-tax.svg)
 
 | Harness | Runtime Stack | Cold Start (Median / p95) | Cold Peak RSS | Install Size (Binary) | External Runtimes / npm | 1-Turn Prompt Tax (DeepSeek / GPT-6.2) |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: |
@@ -42,7 +108,7 @@ Measured via `bench/run_footprint_bench.py` (`--version` 15-run median, `/usr/bi
 
 To avoid inflated comparisons against weak baselines, each model is benchmarked directly against its own vendor's first-party CLI harness (`Codex CLI` for GPT-6.2/6.3, `@deepseek-ai/dsh` for DeepSeek V4.1 Flash):
 
-![Cost vs Solve-Rate Pareto Frontier](docs/assets/pareto-efficiency.svg)
+![Cost vs Solve-Rate Pareto Frontier](https://raw.githubusercontent.com/10o0o/baekji/main/docs/assets/pareto-efficiency.svg)
 
 #### GPT-6.2 Sol `#medium` (`baekji` vs. Stock `Codex CLI 0.180.0`)
 
@@ -71,52 +137,6 @@ To avoid inflated comparisons against weak baselines, each model is benchmarked 
 **Honest trade-off note:** Across the 77 unfiltered public tasks, `baekji` matches DeepSeek's 824-package first-party harness within statistical noise (`p = 1.000` on every suite, exact `29/40` tie on `Terminal-Bench 2.0`) while cutting peak context by `25.9%` and total runtime by `3.4%`. On all four `Senior SWE-bench` tasks where `dsh` passed alone, `baekji` hit its default `--max-steps 120` limit while keeping context around `105k` (vs. `dsh`'s `179k–217k`), pointing to a clear knob (`--max-steps`) for deep monorepo investigations. In `exp31b`, all five `dsh` failures were `HTTP 429` rate-limit early aborts (`4` at step 1, `1` at step 3), whereas `baekji`'s built-in exponential backoff recovered `18/18`.
 
 These empirical findings align with UC Berkeley's *HarnessTax* (`arXiv:2612.05657`) thesis: heavy prompt/tool layers and multi-agent coordination often add `2–5x` fixed overhead without reliably lifting solve rates. Full raw traces, aborted/rejected feature ablations (`ShadowVerifier`, sub-15s async detach, automatic `/plan`, local `codemode`), and third-party Harbor reproduction scripts live in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
-
-## Quick Start
-
-### Install via Homebrew (macOS & Linux)
-
-```bash
-brew install 10o0o/tap/baekji
-```
-
-### Install via Cargo (`crates.io`)
-
-```bash
-cargo install baekji
-```
-
-### Build from source
-
-```bash
-git clone https://github.com/10o0o/baekji.git
-cd baekji
-cargo build --release --bin baekji
-```
-
-Link it into your `PATH` (and optionally add the 3-letter shortcut `bkj`):
-
-```bash
-ln -sfn "$PWD/target/release/baekji" ~/.local/bin/baekji
-ln -sfn "$PWD/target/release/baekji" ~/.local/bin/bkj   # optional shortcut
-```
-
-Or use a shell alias:
-
-```bash
-alias bkj='baekji'
-```
-
-### Start coding
-
-No config file is required — just run `baekji` inside any project and type `/connect`:
-
-```bash
-baekji            # Launch interactive TUI
-baekji -c         # Continue the latest session for this repository
-baekji -p "..."   # Headless single-shot run (--mode json supported)
-baekji doctor     # Check config, connected providers, and local tools
-```
 
 ## Connecting Providers
 
@@ -155,12 +175,12 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 
 ## Optional Configuration
 
-`baekji` works out of the box with zero configuration. When you want custom routing, timeouts, or hooks, copy any template from [`examples/`](examples/) into `~/.config/baekji/`:
+`baekji` works out of the box with zero configuration. When you want custom routing, timeouts, or hooks, copy any template from [`examples/`](https://github.com/10o0o/baekji/tree/main/examples) into `~/.config/baekji/`:
 
-- [`examples/harness.yaml`](examples/harness.yaml) — timeouts, async bash threshold, output slicer, thinking overrides, sandbox options
-- [`examples/profiles.yaml`](examples/profiles.yaml) — multi-provider profiles, 429 quota fallback chains, optional peak-window routing
-- [`examples/hooks.yaml`](examples/hooks.yaml) — zero-token `pre_tool` / `post_edit` shell hooks (also supported per-repo at `.baekji/hooks.yaml`)
-- [`examples/permissions.yaml`](examples/permissions.yaml) — declarative `allow` / `ask` / `deny` command-prefix rules (auto-learned when you press `[a]` on an approval card)
+- [`examples/harness.yaml`](https://github.com/10o0o/baekji/blob/main/examples/harness.yaml) — timeouts, async bash threshold, output slicer, thinking overrides, sandbox options
+- [`examples/profiles.yaml`](https://github.com/10o0o/baekji/blob/main/examples/profiles.yaml) — multi-provider profiles, 429 quota fallback chains, optional peak-window routing
+- [`examples/hooks.yaml`](https://github.com/10o0o/baekji/blob/main/examples/hooks.yaml) — zero-token `pre_tool` / `post_edit` shell hooks (also supported per-repo at `.baekji/hooks.yaml`)
+- [`examples/permissions.yaml`](https://github.com/10o0o/baekji/blob/main/examples/permissions.yaml) — declarative `allow` / `ask` / `deny` command-prefix rules (auto-learned when you press `[a]` on an approval card)
 
 ## Workspace Structure
 
@@ -180,6 +200,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Issues and pull requests are welcome in English or Korean.
+
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/10o0o/baekji/blob/main/LICENSE)

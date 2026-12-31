@@ -1,9 +1,75 @@
 # baekji (백지)
 
+[![CI](https://github.com/10o0o/baekji/actions/workflows/ci.yml/badge.svg)](https://github.com/10o0o/baekji/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/baekji.svg)](https://crates.io/crates/baekji)
+[![GitHub Release](https://img.shields.io/github/v/release/10o0o/baekji)](https://github.com/10o0o/baekji/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**[English](README.md)** · **한국어**
+
 > **Simple is best.**
 > 꼭 필요한 4개의 도구와 `< 1k` 프롬프트만 남긴 백지 같은 Rust 코딩 에이전트.
 
-[English](README.md)
+---
+
+## 빠른 시작 (Quick Start)
+
+### 1. 설치
+
+**Homebrew (macOS & Linux)**
+
+```bash
+brew install 10o0o/tap/baekji
+```
+
+**Cargo (`crates.io`)**
+
+```bash
+cargo install baekji
+```
+
+**프리빌드 바이너리 ([GitHub Releases](https://github.com/10o0o/baekji/releases/latest))**
+
+`macos-arm64`, `macos-x86_64`, `linux-x86_64`, 정적 `linux-x86_64-musl` 아카이브와 `.sha256` 체크섬을 함께 배포합니다.
+
+```bash
+# 예시: Linux x86_64 정적 musl 바이너리 바로 설치
+curl -fsSL https://github.com/10o0o/baekji/releases/latest/download/baekji-linux-x86_64-musl.tar.gz \
+  | tar -xz -C ~/.local/bin baekji
+```
+
+<details>
+<summary>소스에서 직접 빌드하거나 3글자 단축 명령어(bkj) 추가하기</summary>
+
+```bash
+git clone https://github.com/10o0o/baekji.git
+cd baekji
+cargo build --release --bin baekji
+ln -sfn "$PWD/target/release/baekji" ~/.local/bin/baekji
+```
+
+선택 사항 — 3글자 단축 `bkj` 연결:
+
+```bash
+# 셸 alias (Homebrew / Cargo / 바이너리 설치 모두 호환)
+alias bkj='baekji'
+
+# 또는 심볼릭 링크 직접 연결
+ln -sfn "$(command -v baekji)" ~/.local/bin/bkj
+```
+
+</details>
+
+### 2. 바로 실행하기
+
+설정 파일 없이도 바로 켜집니다. 프로젝트 폴더에서 `baekji`를 실행한 뒤 `/connect`로 원하는 프로바이더를 연결하세요.
+
+```bash
+baekji            # 대화형 TUI 시작
+baekji -c         # 현재 저장소의 최근 세션 이어서 실행
+baekji -p "..."   # 비대화형 단일 실행 (`--mode json` 지원)
+baekji doctor     # 설정·연결된 프로바이더·OS 샌드박스·로컬 도구 상태 점검
+```
 
 ---
 
@@ -18,7 +84,7 @@
 
 - **제대로 만든 4개의 도구:** `read`(중복 읽기 방지 + 심볼 아웃라인), 인프로세스 `grep`(`ripgrep`), 무상태 `bash`(즉시 `stdin` EOF · `&` 백그라운드 프로세스 보존 · 15초 무폴링 비동기 분리 · 통과한 테스트 출력 자동 압축), 4-pass 퍼지 `apply_patch`만 남겼습니다.
 - **네이티브 와이어 직결:** 중간 래퍼 없이 OpenAI Responses(WebSocket + SSE 폴백 + Codex Lark Grammar), OpenAI Chat Completions(`reasoning_content` 보존), Anthropic Messages(프롬프트 캐시 브레이크포인트)와 직접 대화합니다.
-- **터미널에서 바로 편한 TUI:** 네이티브 터미널 스크롤백과 드래그 복사가 항상 동시에 동작하는 인라인 뷰포트, 스트리밍 중에도 깨지지 않는 실시간 표 렌더링, 구조화된 `ask_user` 인터랙티브 질문 카드(TUI 전용), 클립보드 이미지 인라인 붙여넣기(`Alt+V` / `Ctrl+V` → `[Image #N]`), OS 샌드박스 기반 `auto-edit` 승인 게이트, `/undo` · `/rewind`, 분기형 `.jsonl` 세션, 0토큰 셸 훅까지 실전에 필요한 것만 담았습니다.
+- **터미널에서 바로 편한 TUI:** 네이티브 터미널 스크롤백과 드래그 복사가 항상 동시에 동작하는 하단 고정 인라인 TUI, 스트리밍 중에도 깨지지 않는 실시간 표 렌더링, 구조화된 `ask_user` 인터랙티브 질문 카드(TUI 전용), 클립보드 이미지 인라인 붙여넣기(`Alt+V` / `Ctrl+V` → `[Image #N]`), OS 샌드박스 기반 `auto-edit` 승인 게이트, `/undo` · `/rewind`, 분기형 `.jsonl` 세션, 0토큰 셸 훅까지 실전에 필요한 것만 담았습니다.
 - **의도적으로 덜어낸 것:** 무거운 플러그인 런타임, 수만 토큰짜리 프롬프트 세금, Node.js/Python 의존성, 타사 도구 인증 파일 탈취는 넣지 않았습니다.
 
 ## 벤치마크
@@ -71,52 +137,6 @@
 **한계와 트레이드오프 공개:** 무편집 공개 과제 `77`건에서 `baekji`는 824개 npm 패키지로 구성된 DeepSeek 자사 공식 하네스(`dsh`)와 모든 스위트에서 통계적 동률(`p = 1.000`, `Terminal-Bench 2.0`은 `29/40` 완전 동률)을 유지하면서 평균 피크 컨텍스트 `-25.9%`, 총 실행 시간 `-3.4%`를 절감했습니다. `Senior SWE-bench`에서 `dsh`가 단독 통과한 `4`과제는 모두 `baekji`가 기본 `--max-steps 120` 상한에 도달한 케이스였으며(`105k` vs `dsh` `179k–217k`), 초대형 모노레포 심층 조사 시 `--max-steps` 조정 여지를 명확히 확인했습니다. `exp31b`에서 `dsh`의 실패 `5`건은 모두 `HTTP 429` 레이트리밋 조기 중단(`1`스텝 `4`건, `3`스텝 `1`건)이었으며 `baekji`는 내장 지수 백오프 재시도로 `18/18` 전부 복구했습니다.
 
 이 실측 결과는 UC Berkeley의 *HarnessTax* (`arXiv:2612.05657`) 분석 — 무거운 프롬프트·도구 레이어와 다중 에이전트 조율이 해결률 향상 없이 `2–5배`의 고정 비용만 누적시킨다 — 과 일치합니다. 원시 트레이스, 기각된 실험(`ShadowVerifier`, 15초 미만 조기 비동기 분리, 자동 `/plan`, 로컬 `codemode`), 공식 Harbor 재현 스크립트 전체는 [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)에서 확인할 수 있습니다.
-
-## 빠른 시작
-
-### Homebrew로 설치 (macOS & Linux)
-
-```bash
-brew install 10o0o/tap/baekji
-```
-
-### Cargo로 설치 (`crates.io`)
-
-```bash
-cargo install baekji
-```
-
-### 소스 빌드
-
-```bash
-git clone https://github.com/10o0o/baekji.git
-cd baekji
-cargo build --release --bin baekji
-```
-
-`PATH`에 연결해 두면 어디서든 바로 실행할 수 있습니다. 짧은 명령어를 선호한다면 3글자 단축 `bkj`도 함께 연결해 보세요.
-
-```bash
-ln -sfn "$PWD/target/release/baekji" ~/.local/bin/baekji
-ln -sfn "$PWD/target/release/baekji" ~/.local/bin/bkj   # 선택: 3글자 단축 실행
-```
-
-또는 셸 alias로 등록해도 됩니다.
-
-```bash
-alias bkj='baekji'
-```
-
-### 바로 실행하기
-
-설정 파일 없이도 바로 켜집니다. 프로젝트 폴더에서 `baekji`를 실행한 뒤 `/connect`로 원하는 프로바이더를 연결하세요.
-
-```bash
-baekji            # 대화형 TUI 시작
-baekji -c         # 현재 저장소의 최근 세션 이어서 실행
-baekji -p "..."   # 비대화형 단일 실행 (`--mode json` 지원)
-baekji doctor     # 설정·연결된 프로바이더·로컬 도구 상태 점검
-```
 
 ## 프로바이더 연결
 
@@ -179,6 +199,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+이슈 및 PR은 한국어·영어 모두 환영합니다.
 
 ## 라이선스
 
