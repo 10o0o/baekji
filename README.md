@@ -179,7 +179,7 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 | `Alt+V` / `Ctrl+V` / `/paste-image` | Paste a clipboard image as an inline `[Image #N]` pill |
 | `/undo` / `/rewind` / `Esc Esc` | Undo the last edit, or rewind both conversation and files |
 | `/fork` / `/tree` / `/resume` | Branch or resume `.jsonl` conversation trees |
-| `/review [--claude]` | Read-only diff review with the active model (or isolated `claude -p`) |
+| `/review` | Read-only diff review with the active model |
 | `/hooks` | Show active `pre_tool` and `post_edit` shell hooks |
 | `/permissions [allow\|ask\|deny\|remove\|reset]` | Inspect or edit OS sandbox and `permissions.yaml` rules (`--local` for per-repo) |
 | `/theme dark\|light\|ansi` | Switch TUI color theme on the fly (works even while streaming) |

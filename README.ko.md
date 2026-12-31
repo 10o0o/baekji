@@ -179,7 +179,7 @@ TUI에서 `/connect`를 실행하거나 표준 API 키 환경변수를 설정하
 | `Alt+V` / `Ctrl+V` / `/paste-image` | 클립보드 이미지를 인라인 `[Image #N]` 토큰으로 첨부 |
 | `/undo` / `/rewind` / `Esc Esc` | 직전 파일 변경 되돌리기 또는 대화와 파일 동시 되감기 |
 | `/fork` / `/tree` / `/resume` | `.jsonl` 세션 트리 분기 및 이어하기 |
-| `/review [--claude]` | 현재 모델(또는 격리 `claude -p`)로 읽기전용 diff 리뷰 |
+| `/review` | 현재 모델로 읽기전용 diff 리뷰 |
 | `/hooks` | 활성 `pre_tool`, `post_edit` 셸 훅 확인 |
 | `/permissions [allow\|ask\|deny\|remove\|reset]` | OS 샌드박스 및 `permissions.yaml` 규칙 조회와 편집 (`--local` 저장소별 적용) |
 | `/theme dark\|light\|ansi` | 런타임 컬러 테마 전환 (에이전트 스트리밍 중에도 즉시 실행) |

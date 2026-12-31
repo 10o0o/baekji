@@ -1,6 +1,6 @@
 use crate::anthropic_messages::AnthropicMessagesProvider;
 use crate::auth::{AuthStore, OpenAiPkceClient};
-use crate::claude_evaluator::ClaudeCliEvaluator;
+use crate::evaluator::NativeProviderEvaluator;
 use crate::openai_completions::OpenAiCompletionsProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
 use crate::traits::{DelegatedEvaluator, NativeProvider, ProviderError, TurnRequest};
@@ -61,8 +61,6 @@ pub struct ResolvedRoute {
     pub active_model: ModelRef,
     pub fallback_chain: Vec<ModelRef>,
     pub used_peak_window: bool,
-    pub evaluator_cmd: String,
-    pub evaluator_model: String,
 }
 
 pub struct SubscriptionRouter {
@@ -128,8 +126,6 @@ impl SubscriptionRouter {
             active_model,
             fallback_chain,
             used_peak_window: in_peak && model_override.is_none() && !use_frontier,
-            evaluator_cmd: entry.evaluator_cmd.clone(),
-            evaluator_model: entry.evaluator_model.clone(),
         })
     }
 
@@ -283,11 +279,12 @@ impl SubscriptionRouter {
         &self.auth_store
     }
 
-    pub fn build_evaluator(&self, route: &ResolvedRoute) -> Arc<dyn DelegatedEvaluator> {
-        Arc::new(ClaudeCliEvaluator::new(
-            &route.evaluator_cmd,
-            &route.evaluator_model,
-        ))
+    pub fn build_evaluator(&self, route: &ResolvedRoute) -> Result<Arc<dyn DelegatedEvaluator>> {
+        let provider = self.build_native_provider(&route.active_model)?;
+        Ok(Arc::new(NativeProviderEvaluator::new(
+            provider,
+            route.active_model.clone(),
+        )))
     }
 }
 

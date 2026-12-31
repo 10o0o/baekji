@@ -807,15 +807,10 @@ pub async fn handle_slash_command(
             Ok(SlashOutcome::Note("Listed available skills".into()))
         }
         "/review" | "/eval" => {
-            let (use_claude_cli, clean_arg) = if let Some(rest) = arg.strip_prefix("--claude") {
-                (true, rest.trim())
-            } else {
-                (false, arg)
-            };
-            let spec = if clean_arg.is_empty() {
+            let spec = if arg.is_empty() {
                 "Audit current git diff for correctness, edge cases, and regressions."
             } else {
-                clean_arg
+                arg
             };
             let note = run_streaming_diff_review(
                 terminal,
@@ -827,7 +822,6 @@ pub async fn handle_slash_command(
                 header_thinking_supported,
                 header_right,
                 show_trace,
-                use_claude_cli,
                 spec,
             )
             .await?;
@@ -871,21 +865,12 @@ async fn run_streaming_diff_review(
     header_thinking_supported: bool,
     header_right: &str,
     show_trace: bool,
-    use_claude_cli: bool,
     spec: &str,
 ) -> Result<String> {
     let cancel = CancellationToken::new();
     let (etx, mut erx) = mpsc::unbounded_channel();
-    let reviewer_label = if use_claude_cli {
-        format!(
-            "{}:{}",
-            kernel.route().evaluator_cmd,
-            kernel.route().evaluator_model
-        )
-    } else {
-        kernel.active_model().canonical_key()
-    };
-    let eval_fut = kernel.review_diff(spec, use_claude_cli, etx, cancel.clone());
+    let reviewer_label = kernel.active_model().canonical_key();
+    let eval_fut = kernel.review_diff(spec, etx, cancel.clone());
     tokio::pin!(eval_fut);
 
     let started = Instant::now();
@@ -945,11 +930,11 @@ async fn run_streaming_diff_review(
                                 Style::default().fg(Color::Cyan),
                             )))
                             .collect();
-                        live_headline = "Streaming Claude diff audit...".into();
+                        live_headline = "Streaming diff review...".into();
                         transcript.push_lines(lines);
                     }
                     EvalStreamEvent::Thinking(t) => {
-                        live_headline = format!("Claude reasoning ({} chars)...", t.chars().count());
+                        live_headline = format!("Review reasoning ({} chars)...", t.chars().count());
                         if show_trace {
                             let lines: Vec<Line<'static>> = t
                                 .lines()
@@ -963,7 +948,7 @@ async fn run_streaming_diff_review(
                         }
                     }
                     EvalStreamEvent::ToolUse { name, summary } => {
-                        live_headline = format!("Claude tool {name}: {summary}");
+                        live_headline = format!("Review tool {name}: {summary}");
                         transcript.push_line(Line::from(Span::styled(
                             format!("  [eval:tool] {name} {summary}"),
                             Style::default().fg(Color::Yellow),
@@ -981,7 +966,7 @@ async fn run_streaming_diff_review(
                             && k.modifiers.contains(KeyModifiers::CONTROL));
                     if is_cancel {
                         cancel.cancel();
-                        live_headline = "Cancelling claude eval...".into();
+                        live_headline = "Cancelling review...".into();
                     }
                 }
             }
@@ -1072,7 +1057,7 @@ fn push_help_lines(transcript: &mut Transcript) {
         Line::from("  /tree               Show append-only session branch tree"),
         Line::from("  /fork <id-prefix>   Fork active branch from a prior message"),
         Line::from("  /compact            Compact earlier messages to free context"),
-        Line::from("  /review [--claude]  Read-only diff review (active model or claude CLI)"),
+        Line::from("  /review             Read-only diff review with active model"),
         Line::from("  /hooks              Show active pre_tool & post_edit shell hooks"),
         Line::from("  /skills             List discovered ~/.agents/skills/*/SKILL.md"),
         Line::from("  /skill:<name> ...   Inject a skill body on demand"),

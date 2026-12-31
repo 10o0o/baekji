@@ -68,10 +68,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/tree", "Show session branch tree"),
     ("/fork", "Fork active branch from a prior message"),
     ("/compact", "Compact earlier messages to free context"),
-    (
-        "/review",
-        "Read-only diff review (active model or `--claude`)",
-    ),
+    ("/review", "Read-only diff review with active model"),
     ("/hooks", "Show active pre_tool & post_edit shell hooks"),
     (
         "/permissions",

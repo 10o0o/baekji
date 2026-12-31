@@ -304,11 +304,11 @@ async fn main() -> Result<()> {
         default_session_path(&cwd)
     };
 
-    // Standalone `--eval` mode without a main prompt: runs isolated Claude CLI evaluator directly.
+    // Standalone `--eval` mode without a main prompt: runs read-only diff review via active native provider.
     if cli.prompt.is_none()
         && let Some(spec_opt) = &cli.eval_spec
     {
-        let evaluator = router.build_evaluator(&route);
+        let evaluator = router.build_evaluator(&route)?;
         let spec = spec_opt
             .as_deref()
             .unwrap_or("Review current working tree git diff against repository conventions.");
@@ -336,7 +336,7 @@ async fn main() -> Result<()> {
             .await?;
         let _ = printer.await;
         println!(
-            "\n[claude evaluator ({})] {}",
+            "\n[review ({})] {}",
             verdict.model,
             if verdict.passed { "PASS" } else { "FAIL" }
         );
@@ -428,13 +428,13 @@ async fn main() -> Result<()> {
             let (etx, mut erx) = mpsc::unbounded_channel();
             let ep = tokio::spawn(async move {
                 while let Some(EvalStreamEvent::Text(t)) = erx.recv().await {
-                    eprintln!("[claude-eval] {t}");
+                    eprintln!("[review] {t}");
                 }
             });
-            if let Ok(verdict) = kernel.evaluate_with_claude(spec, etx, cancel).await {
+            if let Ok(verdict) = kernel.review_diff(spec, etx, cancel).await {
                 let _ = ep.await;
                 eprintln!(
-                    "[claude-eval verdict] {}",
+                    "[review verdict] {}",
                     if verdict.passed { "PASS" } else { "FAIL" }
                 );
             }
@@ -472,15 +472,8 @@ async fn run_login(
             );
             Ok(())
         }
-        "claude" => {
-            println!(
-                "Claude Pro/Max subscription uses the official Claude CLI session.\n\
-                 Run `claude auth login` in your terminal; `baekji` delegates `/review --claude` strictly via `claude -p --output-format stream-json` without extracting tokens."
-            );
-            Ok(())
-        }
         other => anyhow::bail!(
-            "unsupported login provider '{other}' (use `baekji login openai [--device-code]` or export OPENCODE_API_KEY / AI_GATEWAY_API_KEY)"
+            "unsupported login provider '{other}' (use `baekji login openai [--device-code]` or export OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENCODE_API_KEY / AI_GATEWAY_API_KEY)"
         ),
     }
 }
@@ -504,12 +497,8 @@ fn run_profiles(h: &HarnessConfig, p: &ProfilesConfig) -> Result<()> {
             entry.frontier_default.as_str()
         };
         println!(
-            "- {name:14} worker={} | peak={} | frontier={} | eval={}:{}",
-            entry.worker_default,
-            entry.peak_worker,
-            frontier_label,
-            entry.evaluator_cmd,
-            entry.evaluator_model
+            "- {name:14} worker={} | peak={} | frontier={}",
+            entry.worker_default, entry.peak_worker, frontier_label,
         );
     }
     Ok(())
@@ -568,12 +557,7 @@ fn run_doctor(h: &HarnessConfig, p: &ProfilesConfig, store: &AuthStore) -> Resul
         println!("[WARN] no providers connected yet — run `baekji` and type `/connect`");
     }
 
-    for (bin, required) in [
-        ("git", true),
-        ("rg", false),
-        ("bwrap", false),
-        ("claude", false),
-    ] {
+    for (bin, required) in [("git", true), ("rg", false), ("bwrap", false)] {
         let ok = std::process::Command::new("which")
             .arg(bin)
             .output()

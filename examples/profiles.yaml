@@ -5,8 +5,6 @@ profiles:
     worker_default: "openai/gpt-4.1"
     peak_worker: "openai/gpt-4.1"
     frontier_default: "anthropic/claude-sonnet-4-6"
-    evaluator_cmd: "claude"
-    evaluator_model: "sonnet"
     fallback_chain:
       - "openai/gpt-4.1"
       - "anthropic/claude-sonnet-4-6"
@@ -16,8 +14,6 @@ profiles:
     worker_default: "opencode-go/deepseek-v4.1-flash#high"
     peak_worker: "vercel/deepseek/deepseek-v4.1-flash-1214#high"
     frontier_default: "openai-codex/gpt-6.2-sol#medium"
-    evaluator_cmd: "claude"
-    evaluator_model: "opus"
     fallback_chain:
       - "opencode-go/deepseek-v4.1-flash#high"
       - "vercel/deepseek/deepseek-v4.1-flash-1214#high"
@@ -28,7 +24,5 @@ profiles:
     worker_default: "local/qwen-coder#medium"
     peak_worker: "local/qwen-coder#medium"
     frontier_default: ""
-    evaluator_cmd: "claude"
-    evaluator_model: "sonnet"
     fallback_chain:
       - "local/qwen-coder#medium"

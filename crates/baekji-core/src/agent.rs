@@ -80,7 +80,6 @@ pub struct AgentKernel {
     route: ResolvedRoute,
     active_model: ModelRef,
     provider: Arc<dyn NativeProvider>,
-    evaluator: Arc<dyn DelegatedEvaluator>,
     session: SessionTree,
     system_prompt: String,
     tools: Vec<ToolDef>,
@@ -115,7 +114,6 @@ impl AgentKernel {
         let _ = apply_landlock_if_enabled(cfg.sandbox.enable_landlock, &cwd);
         let active_model = route.active_model.clone();
         let provider = router.build_native_provider(&active_model)?;
-        let evaluator = router.build_evaluator(&route);
         let session = if session_path.as_ref().exists() {
             SessionTree::load(session_path)?
         } else {
@@ -125,16 +123,7 @@ impl AgentKernel {
                 &active_model.display_with_thinking(),
             )?
         };
-        Self::with_provider(
-            cwd,
-            cfg,
-            router,
-            route,
-            active_model,
-            provider,
-            evaluator,
-            session,
-        )
+        Self::with_provider(cwd, cfg, router, route, active_model, provider, session)
     }
 
     /// Zero-config tolerant constructor for interactive TUI: if the preferred model's provider
@@ -170,7 +159,6 @@ impl AgentKernel {
                 None => router.build_native_provider_or_unconfigured(&active_model),
             }
         };
-        let evaluator = router.build_evaluator(&route);
         let session = if session_path.as_ref().exists() {
             SessionTree::load(session_path)?
         } else {
@@ -180,16 +168,7 @@ impl AgentKernel {
                 &active_model.display_with_thinking(),
             )?
         };
-        let mut k = Self::with_provider(
-            cwd,
-            cfg,
-            router,
-            route,
-            active_model,
-            provider,
-            evaluator,
-            session,
-        )?;
+        let mut k = Self::with_provider(cwd, cfg, router, route, active_model, provider, session)?;
         k.provider_configured = configured;
         Ok(k)
     }
@@ -202,7 +181,6 @@ impl AgentKernel {
         route: ResolvedRoute,
         active_model: ModelRef,
         provider: Arc<dyn NativeProvider>,
-        evaluator: Arc<dyn DelegatedEvaluator>,
         session: SessionTree,
     ) -> Result<Self> {
         let mut repo_map_cache = RepoMapCache::default();
@@ -226,7 +204,6 @@ impl AgentKernel {
             route,
             active_model,
             provider,
-            evaluator,
             session,
             system_prompt,
             tools,
@@ -483,22 +460,10 @@ impl AgentKernel {
         Ok(plan.dropped_count)
     }
 
-    /// Executes an isolated `Claude` CLI (`stream-json`) diff evaluation (`/eval`, `--eval`).
-    pub async fn evaluate_with_claude(
-        &self,
-        spec_summary: &str,
-        event_tx: mpsc::UnboundedSender<EvalStreamEvent>,
-        cancel: CancellationToken,
-    ) -> Result<EvalVerdict> {
-        self.review_diff(spec_summary, true, event_tx, cancel).await
-    }
-
-    /// Runs a read-only diff review either via the active native provider (default, works
-    /// with any connected provider) or via the external `claude -p` CLI when requested.
+    /// Runs a read-only diff review via the active native provider.
     pub async fn review_diff(
         &self,
         spec_summary: &str,
-        use_claude_cli: bool,
         event_tx: mpsc::UnboundedSender<EvalStreamEvent>,
         cancel: CancellationToken,
     ) -> Result<EvalVerdict> {
@@ -515,31 +480,18 @@ impl AgentKernel {
             self.verify_state.format_badge(),
             self.cache_meter.format_badge()
         );
-        let verdict = if use_claude_cli {
-            self.evaluator
-                .evaluate_diff(
-                    &self.cwd,
-                    spec_summary,
-                    &git_diff,
-                    &verify_summary,
-                    event_tx,
-                    cancel,
-                )
-                .await?
-        } else {
-            let native_eval =
-                NativeProviderEvaluator::new(self.provider.clone(), self.active_model.clone());
-            native_eval
-                .evaluate_diff(
-                    &self.cwd,
-                    spec_summary,
-                    &git_diff,
-                    &verify_summary,
-                    event_tx,
-                    cancel,
-                )
-                .await?
-        };
+        let native_eval =
+            NativeProviderEvaluator::new(self.provider.clone(), self.active_model.clone());
+        let verdict = native_eval
+            .evaluate_diff(
+                &self.cwd,
+                spec_summary,
+                &git_diff,
+                &verify_summary,
+                event_tx,
+                cancel,
+            )
+            .await?;
         Ok(verdict)
     }
 
@@ -1299,27 +1251,6 @@ mod tests {
         }
     }
 
-    struct DummyEval;
-    #[async_trait]
-    impl DelegatedEvaluator for DummyEval {
-        async fn evaluate_diff(
-            &self,
-            _cwd: &Path,
-            _spec: &str,
-            _diff: &str,
-            _verify: &str,
-            _tx: mpsc::UnboundedSender<EvalStreamEvent>,
-            _cancel: CancellationToken,
-        ) -> Result<EvalVerdict, ProviderError> {
-            Ok(EvalVerdict {
-                passed: true,
-                summary: "VERDICT: PASS".into(),
-                raw_output: "VERDICT: PASS".into(),
-                model: "opus".into(),
-            })
-        }
-    }
-
     fn mk_turn(content: Vec<ContentBlock>, stop_reason: StopReason) -> AssistantTurn {
         let usage = TokenUsage {
             input: 100,
@@ -1446,7 +1377,6 @@ mod tests {
             route.clone(),
             route.active_model,
             provider.clone(),
-            Arc::new(DummyEval),
             sess,
         )
         .unwrap();
@@ -1527,7 +1457,6 @@ mod tests {
             route.clone(),
             route.active_model,
             provider,
-            Arc::new(DummyEval),
             sess,
         )
         .unwrap();
@@ -1586,7 +1515,6 @@ mod tests {
             route.clone(),
             route.active_model,
             provider,
-            Arc::new(DummyEval),
             sess,
         )
         .unwrap();
@@ -1720,7 +1648,6 @@ mod tests {
             route.clone(),
             route.active_model,
             provider,
-            Arc::new(DummyEval),
             sess,
         )
         .unwrap()
@@ -1979,7 +1906,6 @@ mod tests {
             route.clone(),
             route.active_model,
             Arc::new(ScriptedProvider::new(vec![])),
-            Arc::new(DummyEval),
             sess,
         )
         .unwrap();

@@ -478,9 +478,11 @@ pub struct ProfileEntry {
     pub peak_worker: String,
     #[serde(default)]
     pub frontier_default: String,
-    #[serde(default = "default_evaluator_cmd")]
+    /// Legacy optional field kept for backwards compatibility with existing profiles.yaml files.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub evaluator_cmd: String,
-    #[serde(default = "default_evaluator_model")]
+    /// Legacy optional field kept for backwards compatibility with existing profiles.yaml files.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub evaluator_model: String,
     #[serde(default)]
     pub fallback_chain: Vec<String>,
@@ -503,8 +505,8 @@ impl Default for ProfilesConfig {
                 worker_default: "openai-codex/gpt-6.2-sol#medium".to_string(),
                 peak_worker: "openai-codex/gpt-6.2-sol#medium".to_string(),
                 frontier_default: "openai-codex/gpt-6.3-astra#medium".to_string(),
-                evaluator_cmd: default_evaluator_cmd(),
-                evaluator_model: default_evaluator_model(),
+                evaluator_cmd: String::new(),
+                evaluator_model: String::new(),
                 fallback_chain: vec![
                     "openai-codex/gpt-6.2-sol#medium".to_string(),
                     "openai/gpt-6.2-sol#medium".to_string(),
@@ -672,12 +674,6 @@ fn default_auto_refresh_hours() -> u64 {
 }
 fn default_hook_timeout_sec() -> u64 {
     15
-}
-fn default_evaluator_cmd() -> String {
-    "claude".to_string()
-}
-fn default_evaluator_model() -> String {
-    "opus".to_string()
 }
 
 #[cfg(test)]

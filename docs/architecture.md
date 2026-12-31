@@ -25,7 +25,7 @@ flowchart TD
 | Crate | Key Modules | Responsibility |
 | :--- | :--- | :--- |
 | `baekji-protocol` | `messages`, `config`, `events`, `session`, `usage` | Provider-neutral turn protocol, YAML config schemas, token/cost ledger, branching `.jsonl` session store |
-| `baekji-providers` | `openai_responses`, `responses_wire`, `openai_completions`, `anthropic_messages`, `auth`, `router`, `claude_evaluator` | Direct wire clients (WebSocket/SSE), sanctioned PKCE OAuth (`0600`), multi-provider routing, HTTP 429 exponential backoff and fallback |
+| `baekji-providers` | `openai_responses`, `responses_wire`, `openai_completions`, `anthropic_messages`, `auth`, `router`, `evaluator` | Direct wire clients (WebSocket/SSE), sanctioned PKCE OAuth (`0600`), multi-provider routing, HTTP 429 exponential backoff and fallback |
 | `baekji-tools` | `read`, `grep`, `bash`, `apply_patch`, `sandbox`, `guard`, `slicer`, `fatal_lint`, `repo_map` | Four core tools, child-process OS sandboxing, secret-path guards, pass-quiet output slicing, and syntax validation |
 | `baekji-core` | `agent`, `tool_exec`, `approval`, `async_bash`, `compaction`, `checkpoint`, `hooks`, `prompt`, `question`, `skills` | ReAct agent kernel, 15s zero-poll async bash detach, approval gate, `/undo` checkpoints, zero-token shell hooks, dynamic context compaction |
 | `baekji` | `main`, `tui/{mod,viewport,render,input,commands,completion,catalog,permissions_ui,question_ui,sessions}` | Thin CLI entrypoint and `ratatui` AlternateScreen TUI |
