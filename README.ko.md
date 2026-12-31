@@ -10,6 +10,8 @@
 > **Simple is best.**
 > 꼭 필요한 4개의 도구와 1k 미만 프롬프트만 남긴 백지 같은 Rust 코딩 에이전트입니다.
 
+![baekji 대화형 TUI 데모](docs/assets/demo.gif)
+
 ---
 
 ## 빠른 시작
