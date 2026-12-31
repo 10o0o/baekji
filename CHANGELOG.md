@@ -3,6 +3,17 @@
 All notable changes to `baekji` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Multimodal image reading (`PNG`, `JPEG`, `GIF`, `WEBP`) directly in the `read` tool across all three native wires, with automatic fallback for text-only models.
+- Unedited 1x real-time TUI demo GIF (`opencode-go/deepseek-v4.1-flash#high`) and single-line inline section navigation bar in `README.md` / `README.ko.md`.
+
+### Changed
+- Simplified `/review` and `--eval` to use the connected native provider exclusively (`NativeProviderEvaluator`), removing the external `claude -p` CLI bridge.
+- Removed personal `peak_routing` scheduling, `chrono-tz` dependency, and unused `shadow_verify` engine (cutting release binary size by nearly 2 MB while preserving legacy config compatibility).
+- Upgraded core dependencies (`ratatui 0.30`, `crossterm 0.29`, `rand 0.10`, `dirs 7`, `sha2 0.11`, `base64 0.23`, and GitHub Actions).
+
 ## [0.0.4] - 2026-12-31
 
 ### Added
@@ -46,6 +57,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - Initial public release of `baekji`: five-crate Rust workspace (`baekji-protocol`, `baekji-providers`, `baekji-tools`, `baekji-core`, `baekji`).
 - Four core tools (`read`, in-process `grep`, stateless `bash`, 4-pass fuzzy `apply_patch`), native OpenAI Responses / Chat Completions / Anthropic Messages wires, branching `.jsonl` sessions, `/undo` and `/rewind` checkpoints, and zero-token shell hooks.
 
+[Unreleased]: https://github.com/10o0o/baekji/compare/v0.0.4...HEAD
 [0.0.4]: https://github.com/10o0o/baekji/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/10o0o/baekji/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/10o0o/baekji/compare/v0.0.1...v0.0.2

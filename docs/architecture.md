@@ -35,7 +35,7 @@ flowchart TD
 ### 1. Four-Tool Headless Core
 Headless (`baekji -p`) mode intentionally exposes only four tools so the system prompt and tool schemas stay under ~1k tokens:
 
-- **`read`** — Bounded line-window reads (`offset`/`limit`), duplicate-read guard, large-file symbol outline, and optional Hashline anchors.
+- **`read`** — Bounded line-window reads (`offset`/`limit`), duplicate-read guard, large-file symbol outline, optional Hashline anchors, and multimodal image reading (`PNG`/`JPEG`/`GIF`/`WEBP`) injected across all three native wires with automatic fallback on text-only models.
 - **`grep`** — In-process `ripgrep` (`grep-regex` + `grep-searcher` + `ignore`) respecting `.gitignore` and excluding secret files without spawning a subprocess.
 - **`bash`** — Stateless shell execution with instant `stdin` EOF, background `&` daemon preservation, 15s zero-poll async detach (`async_bash.rs`, bypassed when `wait: true`), pass-quiet `exit=0` test compression, and 1/3 head + 2/3 tail error slicing (`slicer.rs`).
 - **`apply_patch`** — Codex-format `*** Begin Patch` / `*** End Patch` multi-file atomic patching with 4-pass fuzzy context matching, OpenAI Lark constrained grammar support, and pre-write fatal syntax checks (`fatal_lint.rs`).

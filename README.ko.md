@@ -91,7 +91,7 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 `baekji`는 반대 방향을 택했습니다. **Simple is best.** 켜자마자 바로 반응하고, 컨텍스트를 아끼며, 사용하는 모델과 네이티브 프로토콜로 직접 통신한 뒤 조용히 뒤로 물러나는 도구입니다.
 
-- 핵심 도구 4종: `read`(중복 읽기 방지, 심볼 아웃라인), 인프로세스 `grep`(`ripgrep`), 무상태 `bash`(즉시 `stdin` EOF, `&` 백그라운드 프로세스 보존, 15초 무폴링 비동기 분리, 통과한 테스트 출력 자동 압축), 4단계 퍼지 `apply_patch`만 남겼습니다.
+- 핵심 도구 4종: `read`(중복 읽기 방지, 심볼 아웃라인, 비전 폴백을 지원하는 PNG/JPEG/GIF/WEBP 멀티모달 이미지 읽기), 인프로세스 `grep`(`ripgrep`), 무상태 `bash`(즉시 `stdin` EOF, `&` 백그라운드 프로세스 보존, 15초 무폴링 비동기 분리, 통과한 테스트 출력 자동 압축), 4단계 퍼지 `apply_patch`만 남겼습니다.
 - 네이티브 프로토콜 직결: 중간 래퍼 없이 OpenAI Responses(WebSocket, SSE 폴백, Codex Lark Grammar), OpenAI Chat Completions(`reasoning_content` 보존), Anthropic Messages(프롬프트 캐시 지점)와 직접 통신합니다.
 - 터미널 중심 TUI: 종료 시 터미널을 깔끔하게 복원하는 AlternateScreen TUI, 스트리밍 중 히스토리 스크롤 락을 지원하는 부드러운 마우스 휠 스크롤, 드래그·더블/트리플클릭 자동 복사, 스트리밍 실시간 표 렌더링, 4탭 인터랙티브 `/permissions` 패널, TUI 전용 `ask_user` 구조화 질문 카드, 클립보드 이미지 붙여넣기(`Alt+V` / `Ctrl+V` → `[Image #N]`), OS 샌드박스 기반 `auto-edit` 승인, `/undo`와 `/rewind`, 분기형 `.jsonl` 세션, 선택형 0토큰 셸 훅을 제공합니다.
 - 의도적으로 뺀 기능: 무거운 플러그인 런타임, 수만 토큰짜리 프롬프트 고정 비용, Node.js나 Python 의존성, 타사 도구 인증 파일 접근은 넣지 않았습니다.

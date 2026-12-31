@@ -91,7 +91,7 @@ Most coding agents keep adding layers: longer system prompts, dozens of overlapp
 
 `baekji` takes the opposite path: **simple is best.** It boots in milliseconds, keeps context light, speaks natively to the models you already use, and stays out of your way.
 
-- Four focused tools: `read` (duplicate-read guard and symbol outline), in-process `grep` (`ripgrep`), stateless `bash` (instant `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, pass-quiet test log slicing), and 4-pass fuzzy `apply_patch`.
+- Four focused tools: `read` (duplicate-read guard, symbol outline, and multimodal PNG/JPEG/GIF/WEBP image reading with vision fallback), in-process `grep` (`ripgrep`), stateless `bash` (instant `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, pass-quiet test log slicing), and 4-pass fuzzy `apply_patch`.
 - Direct native wires: OpenAI Responses (WebSocket with SSE fallback and Codex Lark Grammar), OpenAI Chat Completions (`reasoning_content` preserved), and Anthropic Messages (prompt-cache breakpoints) with no wrapper runtime in between.
 - Practical terminal UI: AlternateScreen TUI with clean terminal restore on exit, smooth mouse-wheel scrolling with history scroll-lock, drag/double-click/triple-click auto-copy, streaming Markdown with live column-aligned tables, interactive 4-tab `/permissions` panel, TUI-only structured `ask_user` prompts, inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), OS-sandboxed `auto-edit` approvals, `/undo` and `/rewind`, branching `.jsonl` sessions, and opt-in zero-token shell hooks.
 - Intentionally omitted: no plugin runtime, no multi-thousand-token prompt overhead, no Node.js or Python dependency, and no reading credentials from third-party tools.
