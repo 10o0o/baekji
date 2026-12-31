@@ -90,6 +90,10 @@ struct Cli {
     #[arg(long = "approval", value_enum)]
     approval: Option<CliApprovalMode>,
 
+    /// Disable user and workspace shell hooks (`.baekji/hooks.yaml`, `~/.config/baekji/hooks.yaml`).
+    #[arg(long = "no-hooks")]
+    no_hooks: bool,
+
     /// Disable zero-poll async bash auto-detach (for OFAT A/B benchmarking).
     #[arg(long = "no-async-bash", hide = true)]
     no_async_bash: bool,
@@ -189,20 +193,24 @@ fn load_configs(cli: &Cli, cwd: &Path) -> Result<(HarnessConfig, ProfilesConfig)
 
     // Opt-in shell hooks from user global (`~/.config/baekji/hooks.yaml`, fallback `agent-harness`)
     // and workspace-local (`.baekji/hooks.yaml`, fallback `.ah/hooks.yaml`). Zero overhead when absent.
-    if let Some(cfg_dir) = dirs::config_dir() {
-        for ns in ["baekji", "agent-harness"] {
-            let user_hooks = cfg_dir.join(ns).join("hooks.yaml");
-            if user_hooks.is_file() {
-                h.hooks.merge(HooksConfig::load(&user_hooks)?);
-                break;
+    if cli.no_hooks {
+        h.hooks = HooksConfig::default();
+    } else {
+        if let Some(cfg_dir) = dirs::config_dir() {
+            for ns in ["baekji", "agent-harness"] {
+                let user_hooks = cfg_dir.join(ns).join("hooks.yaml");
+                if user_hooks.is_file() {
+                    h.hooks.merge(HooksConfig::load(&user_hooks)?);
+                    break;
+                }
             }
         }
-    }
-    for dir_name in [".baekji", ".ah"] {
-        let repo_hooks = cwd.join(dir_name).join("hooks.yaml");
-        if repo_hooks.is_file() {
-            h.hooks.merge(HooksConfig::load(&repo_hooks)?);
-            break;
+        for dir_name in [".baekji", ".ah"] {
+            let repo_hooks = cwd.join(dir_name).join("hooks.yaml");
+            if repo_hooks.is_file() {
+                h.hooks.merge(HooksConfig::load(&repo_hooks)?);
+                break;
+            }
         }
     }
 

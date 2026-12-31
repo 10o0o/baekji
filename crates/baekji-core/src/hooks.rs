@@ -118,6 +118,30 @@ impl HookRunner {
     }
 }
 
+fn is_secret_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_ACCESS_TOKEN")
+        || upper.ends_with("_AUTH_TOKEN")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PRIVATE_KEY")
+        || upper.contains("SECRET")
+        || upper.contains("CREDENTIAL")
+        || matches!(
+            upper.as_str(),
+            "AWS_ACCESS_KEY_ID"
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "GITHUB_TOKEN"
+                | "GH_TOKEN"
+                | "NPM_TOKEN"
+                | "CARGO_REGISTRY_TOKEN"
+        )
+}
+
 async fn run_hook_command(
     cwd: &Path,
     rule: &HookRule,
@@ -132,6 +156,11 @@ async fn run_hook_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (k, _) in std::env::vars() {
+        if is_secret_env_var(&k) {
+            cmd.env_remove(&k);
+        }
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -264,5 +293,18 @@ mod tests {
         assert!(ran);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("formatted:src/main.rs"));
+    }
+
+    #[test]
+    fn identifies_secret_env_vars_for_hook_scrubbing() {
+        assert!(is_secret_env_var("OPENAI_API_KEY"));
+        assert!(is_secret_env_var("BAEKJI_HARBOR_API_KEY"));
+        assert!(is_secret_env_var("ANTHROPIC_API_KEY"));
+        assert!(is_secret_env_var("GH_TOKEN"));
+        assert!(is_secret_env_var("AWS_SECRET_ACCESS_KEY"));
+        assert!(!is_secret_env_var("PATH"));
+        assert!(!is_secret_env_var("HOME"));
+        assert!(!is_secret_env_var("BAEKJI_HOOK_EVENT"));
+        assert!(!is_secret_env_var("BAEKJI_TARGET_PATH"));
     }
 }
