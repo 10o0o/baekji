@@ -3,6 +3,15 @@
 All notable changes to `baekji` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.7] - 2026-12-31
+
+### Added
+- `--no-hooks` CLI flag to disable workspace lifecycle hooks (`.baekji/hooks.yaml`, `.ah/hooks.yaml`) for untrusted repositories and benchmark containers.
+- `cargo-binstall` prebuilt binary overrides for `aarch64-unknown-linux-musl` and `aarch64-unknown-linux-gnu`.
+
+### Security
+- Scrubbed credential-like environment variables (`*_API_KEY`, `*_SECRET*`, `*_TOKEN`, `*_PASSWORD`, `AWS_*`, etc.) from workspace hook subprocess environments before execution.
+
 ## [0.0.6] - 2026-12-31
 
 ### Added
@@ -65,6 +74,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - Initial public release of `baekji`: five-crate Rust workspace (`baekji-protocol`, `baekji-providers`, `baekji-tools`, `baekji-core`, `baekji`).
 - Four core tools (`read`, in-process `grep`, stateless `bash`, 4-pass fuzzy `apply_patch`), native OpenAI Responses / Chat Completions / Anthropic Messages wires, branching `.jsonl` sessions, `/undo` and `/rewind` checkpoints, and zero-token shell hooks.
 
+[0.0.7]: https://github.com/10o0o/baekji/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/10o0o/baekji/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/10o0o/baekji/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/10o0o/baekji/compare/v0.0.3...v0.0.4

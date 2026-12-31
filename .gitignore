@@ -1,4 +1,5 @@
 /target
+/target-musl
 **/*.rs.bk
 *.pdb
 .env
