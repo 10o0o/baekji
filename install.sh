@@ -81,6 +81,9 @@ detect_asset() {
               ;;
           esac
           ;;
+        aarch64|arm64)
+          echo "baekji-linux-aarch64-musl.tar.gz"
+          ;;
         *)
           echo "error: unsupported Linux architecture '$arch' (use 'cargo install baekji')" >&2
           exit 1

@@ -3,6 +3,14 @@
 All notable changes to `baekji` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.6] - 2026-12-31
+
+### Added
+- Data-driven `ProviderRegistry` merging the 7 minimal built-in providers with declarative `providers:` entries in `harness.yaml`, supporting custom OpenAI- and Anthropic-compatible gateways, flat-rate coding plans (Z.ai GLM, Kimi For Coding, MiniMax, DeepSeek), and built-in API-key provider overrides (while reserving `openai-codex` for PKCE OAuth).
+- Schema validation guardrails rejecting raw API keys in `api_key_env`, secret headers or CR/LF in `extra_headers`, and non-HTTP base URLs.
+- Automatic `models.dev` syncing via `models_dev_id`, static `models:` precedence, and live `/models` probing for connected OpenAI-compatible custom providers across `/connect`, `/disconnect`, `/model`, tab completion, and `baekji doctor`.
+- Native `linux-aarch64-musl` static release binary target (`ubuntu-24.04-arm`) and ARM64 Linux support in `install.sh`.
+
 ## [0.0.5] - 2026-12-31
 
 ### Added
@@ -57,6 +65,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - Initial public release of `baekji`: five-crate Rust workspace (`baekji-protocol`, `baekji-providers`, `baekji-tools`, `baekji-core`, `baekji`).
 - Four core tools (`read`, in-process `grep`, stateless `bash`, 4-pass fuzzy `apply_patch`), native OpenAI Responses / Chat Completions / Anthropic Messages wires, branching `.jsonl` sessions, `/undo` and `/rewind` checkpoints, and zero-token shell hooks.
 
+[0.0.6]: https://github.com/10o0o/baekji/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/10o0o/baekji/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/10o0o/baekji/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/10o0o/baekji/compare/v0.0.2...v0.0.3
