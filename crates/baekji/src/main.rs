@@ -514,6 +514,21 @@ fn run_doctor(h: &HarnessConfig, p: &ProfilesConfig, store: &AuthStore) -> Resul
         h.async_bash.enabled,
         h.hooks.total_rules()
     );
+    let sandbox_backend = baekji_tools::detect_sandbox_backend();
+    println!(
+        "[{}] sandbox                backend={} (workspace-write, net={})",
+        if sandbox_backend.is_available() {
+            "PASS"
+        } else {
+            "INFO"
+        },
+        sandbox_backend.as_str(),
+        if sandbox_backend.blocks_network_in_kernel() {
+            "blocked"
+        } else {
+            "host"
+        }
+    );
     println!(
         "[PASS] profiles               {} profile(s) loaded (default={})",
         p.profiles.len(),

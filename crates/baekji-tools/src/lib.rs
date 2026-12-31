@@ -5,6 +5,7 @@ pub mod grep;
 pub mod guard;
 pub mod read;
 pub mod repo_map;
+pub mod sandbox;
 pub mod slicer;
 
 use baekji_protocol::{ConstrainedGrammar, ToolDef};
@@ -21,6 +22,10 @@ pub use guard::{
 };
 pub use read::{ReadCache, ReadOptions, compute_line_hash, execute_read};
 pub use repo_map::RepoMapCache;
+pub use sandbox::{
+    BashSandboxMode, SandboxBackend, build_bash_command, detect_sandbox_backend,
+    looks_like_sandbox_denial,
+};
 pub use slicer::{SliceResult, normalize_terminal_noise, slice_command_output};
 
 /// Returns the unified 4-tool schema (`read`, `grep`, `bash`, `apply_patch`) shared across

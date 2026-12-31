@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use suggestions::{SuggestionPicker, extract_suggestions};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use viewport::{ScreenState, Transcript, draw_screen, theme, truncate_to_width};
+use viewport::{ApprovalView, ScreenState, Transcript, draw_screen, theme, truncate_to_width};
 
 struct TerminalGuard {
     mouse_enabled: bool,
@@ -1058,9 +1058,12 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                 secret_prompt_provider: None,
                 completion: None,
                 suggestions: None,
-                pending_approval: pending_approval
-                    .as_ref()
-                    .map(|r| (r.tool_name.as_str(), r.summary.as_str())),
+                pending_approval: pending_approval.as_ref().map(|r| ApprovalView {
+                    tool_name: r.tool_name.as_str(),
+                    summary: r.summary.as_str(),
+                    reason: r.reason.as_deref(),
+                    suggested_prefix: r.suggested_prefix.as_deref(),
+                }),
             };
             draw_screen(terminal, transcript, &screen)?;
 
@@ -1181,12 +1184,16 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                             if handle_scroll_key(transcript, k) {
                                 continue;
                             }
-                            if pending_approval.is_some() {
+                            if let Some(ref cur_req) = pending_approval {
+                                let allow_always_enabled = cur_req.suggested_prefix.is_some()
+                                    || cur_req.tool_name != "bash";
                                 let decision = match k.code {
                                     KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                                         Some((ApprovalDecision::AllowOnce, false))
                                     }
-                                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                                    KeyCode::Char('a') | KeyCode::Char('A')
+                                        if allow_always_enabled =>
+                                    {
                                         Some((ApprovalDecision::AllowAlways, false))
                                     }
                                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -1204,12 +1211,18 @@ async fn run_agent_turn<B: ratatui::backend::Backend>(
                                 {
                                     let (sym, label, color) = match dec {
                                         ApprovalDecision::AllowOnce => {
-                                            ("✓", "approved once", theme::green())
+                                            ("✓", "approved once".to_string(), theme::green())
                                         }
                                         ApprovalDecision::AllowAlways => {
-                                            ("✓", "allowed for session", theme::accent())
+                                            let msg = match &req.suggested_prefix {
+                                                Some(p) => format!("always allowed `{p}`"),
+                                                None => "allowed for session".to_string(),
+                                            };
+                                            ("✓", msg, theme::accent())
                                         }
-                                        ApprovalDecision::Deny => ("✗", "denied", theme::red()),
+                                        ApprovalDecision::Deny => {
+                                            ("✗", "denied".to_string(), theme::red())
+                                        }
                                     };
                                     transcript.push_line(Line::from(Span::styled(
                                         format!("  {sym} {label}: {} ({})", req.tool_name, req.summary),
@@ -2325,7 +2338,12 @@ mod tests {
             secret_prompt_provider: None,
             completion: None,
             suggestions: None,
-            pending_approval: Some(("bash", "cargo test --workspace")),
+            pending_approval: Some(ApprovalView {
+                tool_name: "bash",
+                summary: "git commit -m 'test'",
+                reason: Some("sandbox (bwrap) blocked execution — rerun unsandboxed?"),
+                suggested_prefix: Some("git commit *"),
+            }),
         };
         draw_screen(&mut terminal, &mut transcript, &screen).unwrap();
         let rendered: String = terminal
@@ -2336,8 +2354,8 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(rendered.contains("Approval Required"));
-        assert!(rendered.contains("cargo test --workspace"));
-        assert!(rendered.contains("Allow always"));
+        assert!(rendered.contains("git commit -m 'test'"));
+        assert!(rendered.contains("Always allow `git commit *`"));
     }
 
     #[test]

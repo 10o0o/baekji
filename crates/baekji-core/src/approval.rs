@@ -1,5 +1,10 @@
+use anyhow::Result;
 use baekji_protocol::ApprovalMode;
+use baekji_tools::SandboxBackend;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -14,13 +19,161 @@ pub enum ApprovalDecision {
 pub struct ApprovalRequest {
     pub tool_name: String,
     pub summary: String,
+    pub reason: Option<String>,
+    pub suggested_prefix: Option<String>,
     pub respond: oneshot::Sender<ApprovalDecision>,
+}
+
+/// Declarative prefix/glob permission rules loaded from `~/.config/baekji/permissions.yaml`
+/// and optional workspace `.baekji/permissions.yaml`.
+/// Evaluated per command segment (`deny` > `ask` > `allow`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionRules {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub ask: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleMatch {
+    None,
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl PermissionRules {
+    pub fn default_user_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("baekji")
+            .join("permissions.yaml")
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        let parsed: Self = serde_yaml::from_str(&raw)?;
+        Ok(parsed)
+    }
+
+    pub fn load_for_workspace(cwd: &Path) -> Self {
+        let mut combined = Self::default();
+        let user_path = Self::default_user_path();
+        if user_path.is_file()
+            && let Ok(u) = Self::load_file(&user_path)
+        {
+            combined.merge(u);
+        }
+        let repo_path = cwd.join(".baekji").join("permissions.yaml");
+        if repo_path.is_file()
+            && let Ok(r) = Self::load_file(&repo_path)
+        {
+            combined.merge(r);
+        }
+        combined
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        for p in other.allow {
+            if !self.allow.contains(&p) {
+                self.allow.push(p);
+            }
+        }
+        for p in other.ask {
+            if !self.ask.contains(&p) {
+                self.ask.push(p);
+            }
+        }
+        for p in other.deny {
+            if !self.deny.contains(&p) {
+                self.deny.push(p);
+            }
+        }
+    }
+
+    pub fn add_allow_pattern(&mut self, pattern: String) -> bool {
+        let trimmed = pattern.trim().to_string();
+        if trimmed.is_empty() || self.allow.contains(&trimmed) {
+            return false;
+        }
+        self.allow.push(trimmed);
+        true
+    }
+
+    pub fn persist_allow_pattern(path: &Path, pattern: &str) -> Result<()> {
+        let mut current = if path.is_file() {
+            Self::load_file(path).unwrap_or_default()
+        } else {
+            Self::default()
+        };
+        if !current.add_allow_pattern(pattern.to_string()) {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let yaml = serde_yaml::to_string(&current)?;
+        fs::write(path, yaml)?;
+        Ok(())
+    }
+
+    /// Evaluates a shell command against declarative `deny` / `ask` / `allow` rules.
+    /// Compound commands are split into segments; `deny` wins on any segment,
+    /// `ask` wins over `allow`, and `allow` requires every segment to match.
+    pub fn evaluate_command(&self, raw_command: &str) -> RuleMatch {
+        if self.allow.is_empty() && self.ask.is_empty() && self.deny.is_empty() {
+            return RuleMatch::None;
+        }
+        let segments = split_command_segments_loose(raw_command);
+        if segments.is_empty() {
+            return RuleMatch::None;
+        }
+        for seg in &segments {
+            if self.deny.iter().any(|p| glob_pattern_matches(p, seg)) {
+                return RuleMatch::Deny;
+            }
+        }
+        for seg in &segments {
+            if self.ask.iter().any(|p| glob_pattern_matches(p, seg)) {
+                return RuleMatch::Ask;
+            }
+        }
+        if !self.allow.is_empty()
+            && segments
+                .iter()
+                .all(|seg| self.allow.iter().any(|p| glob_pattern_matches(p, seg)))
+        {
+            return RuleMatch::Allow;
+        }
+        RuleMatch::None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BashExecPlan {
+    /// Execute directly without OS sandbox and without prompting.
+    RunUnsandboxed,
+    /// Execute inside OS workspace-write sandbox with zero interactive prompt.
+    RunSandboxed,
+    /// Prompt the user BEFORE executing (high-impact / secret / Suggest-mode non-readonly).
+    AskBeforeRun {
+        reason: String,
+        suggested_prefix: Option<String>,
+    },
+    /// Hard-denied by `permissions.yaml` `deny` rule.
+    Deny(String),
 }
 
 #[derive(Debug, Default)]
 pub struct ApprovalGate {
     mode: ApprovalMode,
-    always_allowed: HashSet<String>,
+    always_allowed_tools: HashSet<String>,
+    rules: PermissionRules,
+    persist_path: Option<PathBuf>,
     tx: Option<mpsc::UnboundedSender<ApprovalRequest>>,
 }
 
@@ -28,9 +181,23 @@ impl ApprovalGate {
     pub fn new(mode: ApprovalMode) -> Self {
         Self {
             mode,
-            always_allowed: HashSet::new(),
+            always_allowed_tools: HashSet::new(),
+            rules: PermissionRules::default(),
+            persist_path: None,
             tx: None,
         }
+    }
+
+    pub fn with_workspace_rules(mut self, cwd: &Path) -> Self {
+        self.rules = PermissionRules::load_for_workspace(cwd);
+        self.persist_path = Some(PermissionRules::default_user_path());
+        self
+    }
+
+    pub fn with_rules(mut self, rules: PermissionRules, persist_path: Option<PathBuf>) -> Self {
+        self.rules = rules;
+        self.persist_path = persist_path;
+        self
     }
 
     pub fn mode(&self) -> ApprovalMode {
@@ -39,44 +206,109 @@ impl ApprovalGate {
 
     pub fn set_mode(&mut self, mode: ApprovalMode) {
         self.mode = mode;
-        self.always_allowed.clear();
+        self.always_allowed_tools.clear();
+    }
+
+    pub fn rules(&self) -> &PermissionRules {
+        &self.rules
     }
 
     pub fn set_sender(&mut self, tx: Option<mpsc::UnboundedSender<ApprovalRequest>>) {
         self.tx = tx;
     }
 
-    /// Evaluates whether a tool call requires interactive user approval under the active mode.
-    /// `raw_command` MUST be the full untruncated bash command when `tool_name == "bash"`.
-    pub fn needs_approval(&self, tool_name: &str, raw_command: &str) -> bool {
-        if self.always_allowed.contains(tool_name) {
+    pub fn has_interactive_sender(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Evaluates non-bash tools (`apply_patch`, `read`, `grep`).
+    pub fn needs_non_bash_approval(&self, tool_name: &str) -> bool {
+        if self.always_allowed_tools.contains(tool_name) {
             return false;
         }
+        matches!(
+            (self.mode, tool_name),
+            (ApprovalMode::Suggest, "apply_patch")
+        )
+    }
+
+    /// Codex-style bash execution planner:
+    /// - `AutoEdit` with an active OS sandbox runs almost everything inside the sandbox with
+    ///   ZERO prompts, pre-prompting only high-impact/external/secret commands and escalating
+    ///   only when the kernel actually blocks an operation.
+    /// - Declarative `permissions.yaml` (`deny` > `ask` > `allow`) overrides defaults cleanly.
+    pub fn plan_bash(&self, raw_command: &str, backend: SandboxBackend) -> BashExecPlan {
+        let rule_match = self.rules.evaluate_command(raw_command);
+        if rule_match == RuleMatch::Deny {
+            return BashExecPlan::Deny("Blocked by `permissions.yaml` deny rule.".to_string());
+        }
+
+        if self.mode == ApprovalMode::FullAuto {
+            return BashExecPlan::RunUnsandboxed;
+        }
+
+        if rule_match == RuleMatch::Ask {
+            return BashExecPlan::AskBeforeRun {
+                reason: "matched `permissions.yaml` ask rule".to_string(),
+                suggested_prefix: suggest_command_prefix(raw_command),
+            };
+        }
+
+        if mentions_secret_path(raw_command) {
+            return BashExecPlan::AskBeforeRun {
+                reason: "references protected secret/auth path".to_string(),
+                suggested_prefix: None,
+            };
+        }
+
+        if rule_match == RuleMatch::Allow {
+            return BashExecPlan::RunUnsandboxed;
+        }
+
         match self.mode {
-            ApprovalMode::FullAuto => false,
+            ApprovalMode::FullAuto => BashExecPlan::RunUnsandboxed,
             ApprovalMode::AutoEdit => {
-                tool_name == "bash" && !is_safe_local_verify_bash(raw_command)
+                if let Some(reason) = pre_escalation_reason(raw_command, backend) {
+                    return BashExecPlan::AskBeforeRun {
+                        reason: reason.to_string(),
+                        suggested_prefix: suggest_command_prefix(raw_command),
+                    };
+                }
+                if backend.is_available() {
+                    BashExecPlan::RunSandboxed
+                } else if is_safe_local_verify_bash(raw_command) {
+                    BashExecPlan::RunUnsandboxed
+                } else {
+                    BashExecPlan::AskBeforeRun {
+                        reason: "OS sandbox unavailable on this host".to_string(),
+                        suggested_prefix: suggest_command_prefix(raw_command),
+                    }
+                }
             }
-            ApprovalMode::Suggest => match tool_name {
-                "apply_patch" => true,
-                "bash" => !is_safe_readonly_bash(raw_command),
-                _ => false,
-            },
+            ApprovalMode::Suggest => {
+                if is_safe_readonly_bash(raw_command) {
+                    BashExecPlan::RunUnsandboxed
+                } else {
+                    BashExecPlan::AskBeforeRun {
+                        reason: "suggest mode requires approval".to_string(),
+                        suggested_prefix: suggest_command_prefix(raw_command),
+                    }
+                }
+            }
         }
     }
 
-    /// Requests interactive approval if required by the active `ApprovalMode`.
-    /// Returns `true` if approved, `false` if denied or cancelled.
-    pub async fn check(
+    /// Requests interactive approval. If user chooses `AllowAlways`:
+    /// - For `bash` with a `suggested_prefix`, persists `<prefix>` into `permissions.yaml`.
+    /// - For non-bash tools (e.g. `apply_patch`), allows that tool for the rest of the session.
+    pub async fn request_approval(
         &mut self,
         tool_name: &str,
-        raw_command: &str,
         display_summary: &str,
+        reason: Option<String>,
+        suggested_prefix: Option<String>,
         cancel: CancellationToken,
     ) -> bool {
-        if !self.needs_approval(tool_name, raw_command) {
-            return true;
-        }
         let Some(tx) = &self.tx else {
             return true;
         };
@@ -85,6 +317,8 @@ impl ApprovalGate {
             .send(ApprovalRequest {
                 tool_name: tool_name.to_string(),
                 summary: display_summary.to_string(),
+                reason,
+                suggested_prefix: suggested_prefix.clone(),
                 respond: rtx,
             })
             .is_err()
@@ -98,7 +332,16 @@ impl ApprovalGate {
         match decision {
             ApprovalDecision::AllowOnce => true,
             ApprovalDecision::AllowAlways => {
-                self.always_allowed.insert(tool_name.to_string());
+                if tool_name == "bash" {
+                    if let Some(prefix) = suggested_prefix {
+                        self.rules.add_allow_pattern(prefix.clone());
+                        if let Some(path) = &self.persist_path {
+                            let _ = PermissionRules::persist_allow_pattern(path, &prefix);
+                        }
+                    }
+                } else {
+                    self.always_allowed_tools.insert(tool_name.to_string());
+                }
                 true
             }
             ApprovalDecision::Deny => false,
@@ -106,74 +349,298 @@ impl ApprovalGate {
     }
 }
 
-/// Returns true iff every segment of `cmd` is strictly read-only inspection (no redirections,
-/// command substitutions, secret file paths, or mutating flags).
-pub fn is_safe_readonly_bash(cmd: &str) -> bool {
-    let Some(segments) = split_safe_shell_segments(cmd) else {
-        return false;
-    };
-    !segments.is_empty() && segments.iter().all(|seg| is_readonly_segment(seg))
-}
+/// Extracts a safe, granular prefix pattern (e.g. `"git commit *"`, `"cargo add *"`, `"curl *"`)
+/// for `[a] Always allow '<prefix>'`. Returns `None` for inherently dangerous wrappers (`rm`, `sudo`, `dd`, `sh`).
+pub fn suggest_command_prefix(raw_command: &str) -> Option<String> {
+    let segments = split_command_segments_loose(raw_command);
+    // Pick the first non-trivial segment (skip leading `cd <dir>`).
+    let target = segments
+        .iter()
+        .find(|s| {
+            let toks = split_tokens(s);
+            toks.first()
+                .map(|t| t.rsplit('/').next().unwrap_or(t) != "cd")
+                .unwrap_or(false)
+        })
+        .or_else(|| segments.first())?;
 
-/// Returns true iff every segment of `cmd` is either read-only inspection or a standard
-/// local test/lint/typecheck/build verification command (Codex-style workspace-local safety).
-pub fn is_safe_local_verify_bash(cmd: &str) -> bool {
-    let Some(segments) = split_safe_shell_segments(cmd) else {
-        return false;
-    };
-    !segments.is_empty()
-        && segments
-            .iter()
-            .all(|seg| is_readonly_segment(seg) || is_local_verify_segment(seg))
-}
-
-/// Splits a shell command by `&&` and `|` only when no dangerous shell constructs exist
-/// (blocks redirections `>`/`>>`, command substitution `$(...)`/backticks, `;`, newlines, `&`,
-/// and secret file mentions). Allows benign `2>&1` and `2>/dev/null`.
-fn split_safe_shell_segments(cmd: &str) -> Option<Vec<String>> {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-        || trimmed.contains("$(")
-        || trimmed.contains('`')
-        || trimmed.contains("; ")
-        || trimmed.contains(';')
-        || trimmed.contains("<(")
-        || trimmed.contains(">(")
+    let toks = split_tokens(target);
+    let head = toks.first()?;
+    let bin = head.rsplit('/').next().unwrap_or(head);
+    if bin.is_empty()
+        || matches!(
+            bin,
+            "rm" | "sudo"
+                | "su"
+                | "dd"
+                | "mkfs"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "eval"
+                | "exec"
+                | "chmod"
+                | "chown"
+        )
     {
         return None;
     }
 
-    // Never auto-approve commands referencing secret files.
-    let lower = trimmed.to_ascii_lowercase();
+    const SUBCOMMAND_BINS: &[&str] = &[
+        "git",
+        "cargo",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "docker",
+        "kubectl",
+        "gh",
+        "uv",
+        "pip",
+        "pip3",
+        "brew",
+        "rustup",
+        "go",
+        "apt",
+        "apt-get",
+        "systemctl",
+    ];
+    if SUBCOMMAND_BINS.contains(&bin) {
+        // Find first non-flag subcommand token (skip `-C <dir>` style pairs for git).
+        let mut i = 1usize;
+        while i < toks.len() {
+            let t = toks[i];
+            if bin == "git" && matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                i += 2;
+                continue;
+            }
+            if t.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            // Do not suggest permanent always-allow for destructive git subcommands.
+            if bin == "git" && matches!(t, "push" | "reset" | "clean" | "rebase") {
+                return None;
+            }
+            return Some(format!("{bin} {t} *"));
+        }
+    }
+    Some(format!("{bin} *"))
+}
+
+/// Checks whether a command is obviously high-impact or external so `AutoEdit` asks upfront
+/// rather than wasting a sandboxed run that will fail or modify git history unexpectedly.
+fn pre_escalation_reason(cmd: &str, backend: SandboxBackend) -> Option<&'static str> {
+    let segments = split_command_segments_loose(cmd);
+    for seg in &segments {
+        let toks = split_tokens(seg);
+        let Some(&head) = toks.first() else {
+            continue;
+        };
+        let bin = head.rsplit('/').next().unwrap_or(head);
+        let args = &toks[1..];
+        match bin {
+            "sudo" | "su" => return Some("privileged command"),
+            "rm" if args
+                .iter()
+                .any(|a| a.starts_with('-') && (a.contains('r') || a.contains('R'))) =>
+            {
+                return Some("recursive deletion");
+            }
+            "git" => {
+                if let Some(sub) = first_git_subcommand(args) {
+                    if matches!(sub, "push" | "reset" | "clean" | "rebase") {
+                        return Some("high-impact git history/remote operation");
+                    }
+                    if !backend.protects_dot_git_in_kernel() && !is_readonly_git(args) {
+                        return Some("mutates .git repository state");
+                    }
+                }
+            }
+            "curl" | "wget" if !backend.blocks_network_in_kernel() => {
+                return Some("outbound network request");
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn first_git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i];
+        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a);
+    }
+    None
+}
+
+fn mentions_secret_path(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
     for bad in [
         "/.ssh",
         "/.aws",
         "/.gnupg",
+        "/.kube",
         "auth.json",
         ".credentials",
         "id_rsa",
         "id_ed25519",
     ] {
         if lower.contains(bad) {
-            return None;
+            return true;
         }
     }
     for tok in lower.split_whitespace() {
         let base = tok
-            .trim_matches(['"', '\'', '(', ')'])
+            .trim_matches(['"', '\'', '(', ')', ';', ','])
             .rsplit('/')
             .next()
             .unwrap_or("");
         if (base == ".env" || base.starts_with(".env."))
             && !matches!(base, ".env.example" | ".env.sample" | ".env.template")
         {
-            return None;
+            return true;
         }
     }
+    false
+}
 
-    // Strip benign stderr-only redirects before checking for any remaining `>` / `&`.
+/// Simple wildcard matcher (`*` matches 0+ chars). Trailing `" *"` matches both
+/// `"git commit"` and `"git commit -m foo"` (OpenCode/Claude Code convention).
+pub fn glob_pattern_matches(pattern: &str, text: &str) -> bool {
+    let pat = pattern.trim();
+    let txt = text.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(stem) = pat.strip_suffix(" *") {
+        if txt == stem {
+            return true;
+        }
+        if let Some(rest) = txt.strip_prefix(stem)
+            && rest.starts_with(char::is_whitespace)
+        {
+            return true;
+        }
+    }
+    wildcard_match(pat.as_bytes(), txt.as_bytes())
+}
+
+fn wildcard_match(pat: &[u8], txt: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// Splits a shell command on `&&`, `||`, `;`, `|`, and `\n` outside quotes for rule/prefix
+/// inspection without failing on harmless compound syntax.
+fn split_command_segments_loose(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && !in_single && i + 1 < chars.len() {
+            cur.push(ch);
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let is_sep = if ch == ';' || ch == '\n' || ch == '\r' {
+                Some(1)
+            } else if ch == '&' && i + 1 < chars.len() && chars[i + 1] == '&' {
+                Some(2)
+            } else if ch == '|' {
+                if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            } else {
+                None
+            };
+            if let Some(step) = is_sep {
+                let s = cur.trim().to_string();
+                if !s.is_empty() && !s.starts_with('#') {
+                    segments.push(s);
+                }
+                cur.clear();
+                i += step;
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    let last = cur.trim().to_string();
+    if !last.is_empty() && !last.starts_with('#') {
+        segments.push(last);
+    }
+    segments
+}
+
+/// Strictly splits compound commands (`&&`, `||`, `;`, `|`, `\n`) for `Suggest` mode and
+/// non-sandbox fallback, rejecting redirects (`>`/`>>`/`<<`), command substitutions (`$(...)`/backticks),
+/// background `&`, and secret file paths.
+fn split_safe_shell_segments(cmd: &str) -> Option<Vec<String>> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains("<(")
+        || trimmed.contains(">(")
+        || trimmed.contains("<<")
+        || mentions_secret_path(trimmed)
+    {
+        return None;
+    }
+
     let cleaned = trimmed
         .replace("2>&1", " ")
         .replace("2>/dev/null", " ")
@@ -182,7 +649,6 @@ fn split_safe_shell_segments(cmd: &str) -> Option<Vec<String>> {
         return None;
     }
 
-    // Split on `&&` and `|`, rejecting standalone `&` (background) or `||`.
     let mut segments = Vec::new();
     let mut cur = String::new();
     let chars: Vec<char> = cleaned.chars().collect();
@@ -219,14 +685,25 @@ fn split_safe_shell_segments(cmd: &str) -> Option<Vec<String>> {
                 return None;
             }
             if ch == '|' {
-                if i + 1 < chars.len() && chars[i + 1] == '|' {
-                    return None;
-                }
+                let step = if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    2
+                } else {
+                    1
+                };
                 let s = cur.trim().to_string();
                 if s.is_empty() {
                     return None;
                 }
                 segments.push(s);
+                cur.clear();
+                i += step;
+                continue;
+            }
+            if ch == ';' || ch == '\n' || ch == '\r' {
+                let s = cur.trim().to_string();
+                if !s.is_empty() && !s.starts_with('#') {
+                    segments.push(s);
+                }
                 cur.clear();
                 i += 1;
                 continue;
@@ -239,16 +716,37 @@ fn split_safe_shell_segments(cmd: &str) -> Option<Vec<String>> {
         return None;
     }
     let last = cur.trim().to_string();
-    if last.is_empty() {
-        return None;
+    if !last.is_empty() && !last.starts_with('#') {
+        segments.push(last);
     }
-    segments.push(last);
-    Some(segments)
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments)
+    }
+}
+
+/// Strictly read-only inspection check (used in `Suggest` mode and non-sandbox fallback).
+pub fn is_safe_readonly_bash(cmd: &str) -> bool {
+    let Some(segments) = split_safe_shell_segments(cmd) else {
+        return false;
+    };
+    !segments.is_empty() && segments.iter().all(|seg| is_readonly_segment(seg))
+}
+
+/// Read-only + standard local test/lint/build check (used only when OS sandbox is unavailable).
+pub fn is_safe_local_verify_bash(cmd: &str) -> bool {
+    let Some(segments) = split_safe_shell_segments(cmd) else {
+        return false;
+    };
+    !segments.is_empty()
+        && segments
+            .iter()
+            .all(|seg| is_readonly_segment(seg) || is_local_verify_segment(seg))
 }
 
 fn split_tokens(seg: &str) -> Vec<&str> {
     let mut toks: Vec<&str> = seg.split_whitespace().collect();
-    // Skip benign leading `KEY=VALUE` env overrides (block PATH / LD_* tampering).
     while let Some(first) = toks.first() {
         if let Some((k, _)) = first.split_once('=')
             && !k.is_empty()
@@ -279,7 +777,8 @@ fn is_readonly_segment(seg: &str) -> bool {
 
     if matches!(
         bin,
-        "ls" | "ll"
+        "cd" | "ls"
+            | "ll"
             | "la"
             | "pwd"
             | "wc"
@@ -315,6 +814,7 @@ fn is_readonly_segment(seg: &str) -> bool {
             | "printf"
             | "true"
             | "false"
+            | "jq"
     ) {
         return true;
     }
@@ -368,10 +868,10 @@ fn is_readonly_git(args: &[&str]) -> bool {
                 .any(|&f| matches!(f, "-d" | "-D" | "-m" | "-M" | "-f" | "-c" | "-C")),
             "tag" => {
                 rest.is_empty()
-                    || rest
+                    || (rest
                         .iter()
                         .all(|&f| f == "-l" || f == "--list" || !f.starts_with('-'))
-                        && rest.iter().any(|&f| f == "-l" || f == "--list")
+                        && rest.iter().any(|&f| f == "-l" || f == "--list"))
             }
             "remote" => rest.is_empty() || rest == ["-v"] || rest == ["--verbose"],
             _ => false,
@@ -452,70 +952,121 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn enforces_modes_and_caches_allow_always() {
-        let mut gate = ApprovalGate::new(ApprovalMode::AutoEdit);
-        assert!(!gate.needs_approval("read", ""));
-        assert!(!gate.needs_approval("apply_patch", ""));
-        // Read-only and local verify commands auto-pass in AutoEdit
-        assert!(!gate.needs_approval("bash", "git status"));
-        assert!(!gate.needs_approval("bash", "ls -la | head -n 20"));
-        assert!(!gate.needs_approval("bash", "cargo test --workspace"));
-        assert!(!gate.needs_approval("bash", "pytest -q && cargo clippy"));
-        // Mutating / external / secret / chained-unsafe commands MUST require approval
-        assert!(gate.needs_approval("bash", "rm -rf /tmp/x"));
-        assert!(gate.needs_approval("bash", "git commit -m 'hi'"));
-        assert!(gate.needs_approval("bash", "git push origin main"));
-        assert!(gate.needs_approval("bash", "cargo test && rm -rf /tmp/x"));
-        assert!(gate.needs_approval("bash", "ls > out.txt"));
-        assert!(gate.needs_approval("bash", "echo $(whoami)"));
-        assert!(gate.needs_approval("bash", "find . -delete"));
-        assert!(gate.needs_approval("bash", "sed -i 's/a/b/' file.txt"));
-        assert!(gate.needs_approval("bash", "cat .env"));
-        assert!(gate.needs_approval("bash", "curl https://example.com"));
+    async fn codex_style_auto_edit_runs_workspace_commands_sandboxed_and_learns_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let perm_file = tmp.path().join("permissions.yaml");
+        let mut gate = ApprovalGate::new(ApprovalMode::AutoEdit)
+            .with_rules(PermissionRules::default(), Some(perm_file.clone()));
 
+        // Under OS sandbox (bwrap), arbitrary workspace commands run sandboxed with ZERO prompts!
+        assert_eq!(
+            gate.plan_bash(
+                "cd src && cat a.rs; cat b.rs || true",
+                SandboxBackend::Bwrap
+            ),
+            BashExecPlan::RunSandboxed
+        );
+        assert_eq!(
+            gate.plan_bash("python3 -c 'print(1+1)'", SandboxBackend::Bwrap),
+            BashExecPlan::RunSandboxed
+        );
+        assert_eq!(
+            gate.plan_bash("cargo test --workspace", SandboxBackend::Bwrap),
+            BashExecPlan::RunSandboxed
+        );
+
+        // High-impact external/secret commands still prompt upfront
+        assert!(matches!(
+            gate.plan_bash("git push origin main", SandboxBackend::Bwrap),
+            BashExecPlan::AskBeforeRun {
+                suggested_prefix: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            gate.plan_bash("rm -rf /tmp/x", SandboxBackend::Bwrap),
+            BashExecPlan::AskBeforeRun {
+                suggested_prefix: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            gate.plan_bash("cat .env", SandboxBackend::Bwrap),
+            BashExecPlan::AskBeforeRun {
+                suggested_prefix: None,
+                ..
+            }
+        ));
+
+        // Landlock fallback (no kernel .git hole) prompts on mutating git commit
+        assert!(matches!(
+            gate.plan_bash("git commit -m 'hi'", SandboxBackend::Landlock),
+            BashExecPlan::AskBeforeRun {
+                suggested_prefix: Some(ref p),
+                ..
+            } if p == "git commit *"
+        ));
+
+        // Approving with AllowAlways persists ONLY the granular prefix (`git commit *`)!
         let (tx, mut rx) = mpsc::unbounded_channel();
         gate.set_sender(Some(tx));
-
-        // 1. Deny blocks execution
         let h = tokio::spawn(async move {
             let req = rx.recv().await.unwrap();
-            assert_eq!(req.tool_name, "bash");
-            let _ = req.respond.send(ApprovalDecision::Deny);
-            rx
-        });
-        assert!(
-            !gate
-                .check(
-                    "bash",
-                    "rm -rf /tmp/x",
-                    "rm -rf /tmp/x",
-                    CancellationToken::new()
-                )
-                .await
-        );
-        let mut rx = h.await.unwrap();
-
-        // 2. AllowAlways caches tool for rest of session
-        let h2 = tokio::spawn(async move {
-            let req = rx.recv().await.unwrap();
+            assert_eq!(req.suggested_prefix.as_deref(), Some("git commit *"));
             let _ = req.respond.send(ApprovalDecision::AllowAlways);
         });
         assert!(
-            gate.check(
+            gate.request_approval(
                 "bash",
-                "npm install foo",
-                "npm install foo",
-                CancellationToken::new()
+                "git commit -m 'hi'",
+                Some("sandbox blocked".into()),
+                suggest_command_prefix("git commit -m 'hi'"),
+                CancellationToken::new(),
             )
             .await
         );
-        h2.await.unwrap();
-        assert!(!gate.needs_approval("bash", "npm install bar"));
+        h.await.unwrap();
 
-        // 3. Switching to Suggest clears always_allowed: read-only passes, verify & patch ask
+        // Now `git commit ...` runs unsandboxed directly, while `npm install` does NOT!
+        assert_eq!(
+            gate.plan_bash("git commit -m 'second'", SandboxBackend::Landlock),
+            BashExecPlan::RunUnsandboxed
+        );
+        assert!(perm_file.is_file());
+        let reloaded = PermissionRules::load_file(&perm_file).unwrap();
+        assert!(reloaded.allow.contains(&"git commit *".to_string()));
+        assert_eq!(
+            gate.plan_bash("npm install evil", SandboxBackend::None),
+            BashExecPlan::AskBeforeRun {
+                reason: "OS sandbox unavailable on this host".into(),
+                suggested_prefix: Some("npm install *".into()),
+            }
+        );
+
+        // Suggest mode allows compound read-only (`;`, `||`, `cd`, multi-line) without prompting
         gate.set_mode(ApprovalMode::Suggest);
-        assert!(gate.needs_approval("apply_patch", ""));
-        assert!(!gate.needs_approval("bash", "git -C . diff HEAD"));
-        assert!(gate.needs_approval("bash", "cargo test --workspace"));
+        assert_eq!(
+            gate.plan_bash(
+                "cd src && cat a.rs; cat b.rs || true",
+                SandboxBackend::Bwrap
+            ),
+            BashExecPlan::RunUnsandboxed
+        );
+        assert!(gate.needs_non_bash_approval("apply_patch"));
+    }
+
+    #[test]
+    fn declarative_deny_and_ask_rules_take_precedence() {
+        let rules = PermissionRules {
+            allow: vec!["git *".into(), "cargo *".into()],
+            ask: vec!["git commit *".into()],
+            deny: vec!["git push *".into()],
+        };
+        assert_eq!(rules.evaluate_command("git status"), RuleMatch::Allow);
+        assert_eq!(rules.evaluate_command("git commit -m ok"), RuleMatch::Ask);
+        assert_eq!(
+            rules.evaluate_command("git status && git push origin main"),
+            RuleMatch::Deny
+        );
     }
 }

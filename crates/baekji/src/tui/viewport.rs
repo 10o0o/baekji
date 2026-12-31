@@ -208,6 +208,14 @@ impl Transcript {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ApprovalView<'a> {
+    pub tool_name: &'a str,
+    pub summary: &'a str,
+    pub reason: Option<&'a str>,
+    pub suggested_prefix: Option<&'a str>,
+}
+
 pub struct ScreenState<'a> {
     pub header_model: String,
     pub header_thinking: String,
@@ -226,7 +234,7 @@ pub struct ScreenState<'a> {
     pub secret_prompt_provider: Option<&'a str>,
     pub completion: Option<&'a CompletionPopup>,
     pub suggestions: Option<&'a SuggestionPicker>,
-    pub pending_approval: Option<(&'a str, &'a str)>,
+    pub pending_approval: Option<ApprovalView<'a>>,
 }
 
 pub fn draw_screen<B: ratatui::backend::Backend>(
@@ -263,10 +271,10 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
             0
         };
 
-        let approval_height = if state.pending_approval.is_some() {
-            5u16
-        } else {
-            0u16
+        let approval_height = match state.pending_approval {
+            Some(view) if view.reason.is_some() => 6u16,
+            Some(_) => 5u16,
+            None => 0u16,
         };
         let activity_height = if state.busy && approval_height == 0 {
             1u16
@@ -316,8 +324,8 @@ pub fn draw_screen<B: ratatui::backend::Backend>(
             idx += 1;
         }
 
-        if let Some((tool_name, summary)) = state.pending_approval {
-            render_approval_card(frame, inset_h(chunks[idx], 1), tool_name, summary);
+        if let Some(view) = state.pending_approval {
+            render_approval_card(frame, inset_h(chunks[idx], 1), view);
             idx += 1;
         }
 
@@ -514,55 +522,72 @@ fn render_footer_bar(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_approval_card(
-    frame: &mut ratatui::Frame<'_>,
-    area: Rect,
-    tool_name: &str,
-    summary: &str,
-) {
+fn render_approval_card(frame: &mut ratatui::Frame<'_>, area: Rect, view: ApprovalView<'_>) {
     let inner_w = area.width.saturating_sub(4) as usize;
-    let clean_summary = summary.replace('\n', " ↵ ");
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("  ", Style::default()),
+    let clean_summary = view.summary.replace('\n', " ↵ ");
+    let mut lines = vec![Line::from(vec![
+        Span::styled("  ", Style::default()),
+        Span::styled(
+            truncate_to_width(&clean_summary, inner_w),
+            Style::default()
+                .fg(theme::text())
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    if let Some(reason) = view.reason {
+        lines.push(Line::from(vec![
+            Span::styled("  ↳ ", Style::default().fg(theme::amber())),
             Span::styled(
-                truncate_to_width(&clean_summary, inner_w),
-                Style::default()
-                    .fg(theme::text())
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::styled(
-                "[y / Enter]",
-                Style::default()
-                    .fg(theme::green())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Allow once   ", Style::default().fg(theme::muted())),
-            Span::styled(
-                "[a]",
-                Style::default()
-                    .fg(theme::accent())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                " Allow always (session)   ",
+                truncate_to_width(reason, inner_w.saturating_sub(2)),
                 Style::default().fg(theme::muted()),
             ),
-            Span::styled(
-                "[n / Esc]",
-                Style::default()
-                    .fg(theme::red())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Deny", Style::default().fg(theme::muted())),
-        ]),
-    ];
+        ]));
+    }
+    lines.push(Line::from(""));
 
-    let title = format!(" Approval Required · {tool_name} ");
+    let mut actions = vec![
+        Span::styled("  ", Style::default()),
+        Span::styled(
+            "[y / Enter]",
+            Style::default()
+                .fg(theme::green())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Allow once   ", Style::default().fg(theme::muted())),
+    ];
+    if let Some(prefix) = view.suggested_prefix {
+        actions.push(Span::styled(
+            "[a]",
+            Style::default()
+                .fg(theme::accent())
+                .add_modifier(Modifier::BOLD),
+        ));
+        actions.push(Span::styled(
+            format!(" Always allow `{prefix}`   "),
+            Style::default().fg(theme::muted()),
+        ));
+    } else if view.tool_name != "bash" {
+        actions.push(Span::styled(
+            "[a]",
+            Style::default()
+                .fg(theme::accent())
+                .add_modifier(Modifier::BOLD),
+        ));
+        actions.push(Span::styled(
+            " Allow always (session)   ",
+            Style::default().fg(theme::muted()),
+        ));
+    }
+    actions.push(Span::styled(
+        "[n / Esc]",
+        Style::default()
+            .fg(theme::red())
+            .add_modifier(Modifier::BOLD),
+    ));
+    actions.push(Span::styled(" Deny", Style::default().fg(theme::muted())));
+    lines.push(Line::from(actions));
+
+    let title = format!(" Approval Required · {} ", view.tool_name);
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)

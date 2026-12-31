@@ -1,0 +1,11 @@
+# Declarative shell permission rules (optional).
+# Place at ~/.config/baekji/permissions.yaml (global) or <repo>/.baekji/permissions.yaml (per-repo).
+# Precedence per command segment: deny > ask > allow.
+# Pressing [a] on an approval card automatically appends learned prefixes to `allow`.
+
+allow:
+  # - "git commit *"
+  # - "cargo add *"
+ask: []
+deny:
+  # - "git push *"

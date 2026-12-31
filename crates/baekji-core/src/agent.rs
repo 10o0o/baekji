@@ -1,4 +1,4 @@
-use crate::approval::{ApprovalGate, ApprovalRequest};
+use crate::approval::{ApprovalGate, ApprovalRequest, PermissionRules};
 use crate::async_bash::{AsyncBashManager, CompletedBgJob};
 use crate::checkpoint::CheckpointStack;
 use crate::compaction::{compact_history, estimate_messages_tokens};
@@ -212,7 +212,7 @@ impl AgentKernel {
         let skills = SkillIndex::discover(&cwd);
         let async_bash = AsyncBashManager::new(cfg.async_bash.detach_floor_ms);
         let shadow_verifier = ShadowVerifier::new(cfg.shadow_verify.enabled);
-        let approval_gate = ApprovalGate::new(cfg.sandbox.approval_mode);
+        let approval_gate = ApprovalGate::new(cfg.sandbox.approval_mode).with_workspace_rules(&cwd);
         let hook_runner = HookRunner::new(cfg.hooks.clone());
 
         Ok(Self {
@@ -322,6 +322,10 @@ impl AgentKernel {
 
     pub fn set_approval_sender(&mut self, tx: Option<mpsc::UnboundedSender<ApprovalRequest>>) {
         self.approval_gate.set_sender(tx);
+    }
+
+    pub fn permission_rules(&self) -> &PermissionRules {
+        self.approval_gate.rules()
     }
 
     pub fn checkpoint_count(&self) -> usize {

@@ -10,7 +10,9 @@ pub mod skills;
 mod tool_exec;
 
 pub use agent::{AgentKernel, KernelRunReport, KernelTelemetry, VerifyState};
-pub use approval::{ApprovalDecision, ApprovalGate, ApprovalRequest};
+pub use approval::{
+    ApprovalDecision, ApprovalGate, ApprovalRequest, BashExecPlan, PermissionRules,
+};
 pub use async_bash::{AsyncBashManager, CompletedBgJob, RunOrDetachOutcome};
 pub use checkpoint::{CheckpointStack, TurnCheckpoint};
 pub use compaction::{compact_history, estimate_messages_tokens};

@@ -136,6 +136,7 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 | `/fork` / `/tree` / `/resume` | Branch or resume `.jsonl` conversation trees |
 | `/review [--claude]` | Read-only diff review with the active model (or isolated `claude -p`) |
 | `/hooks` | Show active `pre_tool` and `post_edit` shell hooks |
+| `/permissions` | Show OS sandbox backend and learned permission rules |
 | `/theme dark\|light\|ansi` | Switch TUI color theme on the fly |
 | `Ctrl+O` | Collapse or expand tool outputs |
 | `/mouse` | Toggle wheel scroll capture vs native terminal text selection |
@@ -148,6 +149,7 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 - [`examples/harness.yaml`](examples/harness.yaml) — timeouts, async bash threshold, output slicer, thinking overrides, sandbox options
 - [`examples/profiles.yaml`](examples/profiles.yaml) — multi-provider profiles, 429 quota fallback chains, optional peak-window routing
 - [`examples/hooks.yaml`](examples/hooks.yaml) — zero-token `pre_tool` / `post_edit` shell hooks (also supported per-repo at `.baekji/hooks.yaml`)
+- [`examples/permissions.yaml`](examples/permissions.yaml) — declarative `allow` / `ask` / `deny` command-prefix rules (auto-learned when you press `[a]` on an approval card)
 
 ## Workspace Structure
 

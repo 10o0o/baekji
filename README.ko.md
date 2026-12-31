@@ -136,6 +136,7 @@ TUI에서 `/connect`를 실행하거나 표준 API 키 환경변수를 설정하
 | `/fork` / `/tree` / `/resume` | `.jsonl` 세션 트리 분기 및 이어하기 |
 | `/review [--claude]` | 현재 모델(또는 격리 `claude -p`)로 읽기전용 diff 리뷰 |
 | `/hooks` | 활성 `pre_tool` / `post_edit` 셸 훅 확인 |
+| `/permissions` | OS 샌드박스 백엔드 및 학습된 명령 접두사 규칙 확인 |
 | `/theme dark\|light\|ansi` | 런타임 컬러 테마 전환 |
 | `Ctrl+O` | 도구 실행 결과 접기/펼치기 |
 | `/mouse` | 마우스 휠 스크롤 캡처와 기본 드래그 복사 전환 |
@@ -148,6 +149,7 @@ TUI에서 `/connect`를 실행하거나 표준 API 키 환경변수를 설정하
 - [`examples/harness.yaml`](examples/harness.yaml) — 타임아웃, 비동기 bash 기준 시간, 출력 슬라이서, 추론 강도 오버라이드
 - [`examples/profiles.yaml`](examples/profiles.yaml) — 멀티 프로바이더 프로파일, 429 쿼터 폴백 체인, 피크 시간대 라우팅
 - [`examples/hooks.yaml`](examples/hooks.yaml) — 0토큰 옵트인 `pre_tool` / `post_edit` 셸 훅 (저장소별 `.baekji/hooks.yaml`도 지원)
+- [`examples/permissions.yaml`](examples/permissions.yaml) — 선언적 `allow` / `ask` / `deny` 명령 접두사 규칙 (승인 카드에서 `[a]`를 누르면 자동 저장)
 
 ## 워크스페이스 구조
 

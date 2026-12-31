@@ -1,11 +1,13 @@
 use crate::agent::AgentKernel;
+use crate::approval::{BashExecPlan, suggest_command_prefix};
 use crate::async_bash::RunOrDetachOutcome;
 use crate::checkpoint::extract_patch_target_paths;
 use anyhow::{Context, Result};
 use baekji_protocol::{HarnessConfig, JsonStreamEvent, StreamDelta, ToolCall, ToolResultData};
 use baekji_tools::{
-    BashOptions, GrepParams, ReadCache, ReadOptions, execute_apply_patch, execute_grep,
-    execute_read, is_verifiable_code_path, run_lean_bash,
+    BashOptions, BashSandboxMode, GrepParams, ReadCache, ReadOptions, detect_sandbox_backend,
+    execute_apply_patch, execute_grep, execute_read, is_verifiable_code_path,
+    looks_like_sandbox_denial, run_lean_bash,
 };
 use futures::future::join_all;
 use serde_json::{Value, json};
@@ -14,6 +16,18 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
+
+struct BgLaunchInfo {
+    bg_id: u64,
+    elapsed_sec: f64,
+    short_cmd: String,
+    preview: String,
+}
+
+enum BashExecOnce {
+    Finished(baekji_tools::BashResult),
+    Backgrounded(BgLaunchInfo),
+}
 
 impl AgentKernel {
     pub(crate) async fn execute_readonly_batch(
@@ -112,38 +126,123 @@ impl AgentKernel {
         } else {
             ""
         };
-        let tr = if !self
-            .approval_gate
-            .check(&tc.name, raw_bash_cmd, &arg_summary, cancel.clone())
-            .await
-        {
-            err_tool_result(
-                tc,
-                format!(
+
+        enum PreCheckOutcome {
+            RunTool {
+                sandbox: BashSandboxMode,
+                allow_escalation: bool,
+            },
+            Blocked(String),
+        }
+
+        let pre = if tc.name == "bash" {
+            let backend = detect_sandbox_backend();
+            match self.approval_gate.plan_bash(raw_bash_cmd, backend) {
+                BashExecPlan::Deny(msg) => PreCheckOutcome::Blocked(msg),
+                BashExecPlan::RunUnsandboxed => PreCheckOutcome::RunTool {
+                    sandbox: BashSandboxMode::Off,
+                    allow_escalation: false,
+                },
+                BashExecPlan::RunSandboxed => PreCheckOutcome::RunTool {
+                    sandbox: BashSandboxMode::WorkspaceWrite,
+                    allow_escalation: true,
+                },
+                BashExecPlan::AskBeforeRun {
+                    reason,
+                    suggested_prefix,
+                } => {
+                    let ok = self
+                        .approval_gate
+                        .request_approval(
+                            "bash",
+                            &arg_summary,
+                            Some(reason),
+                            suggested_prefix,
+                            cancel.clone(),
+                        )
+                        .await;
+                    if ok {
+                        PreCheckOutcome::RunTool {
+                            sandbox: BashSandboxMode::Off,
+                            allow_escalation: false,
+                        }
+                    } else {
+                        PreCheckOutcome::Blocked(format!(
+                            "Denied by user approval policy ({}).",
+                            self.approval_gate.mode().as_str()
+                        ))
+                    }
+                }
+            }
+        } else if self.approval_gate.needs_non_bash_approval(&tc.name) {
+            let ok = self
+                .approval_gate
+                .request_approval(
+                    &tc.name,
+                    &arg_summary,
+                    Some("suggest mode requires approval".into()),
+                    None,
+                    cancel.clone(),
+                )
+                .await;
+            if ok {
+                PreCheckOutcome::RunTool {
+                    sandbox: BashSandboxMode::Off,
+                    allow_escalation: false,
+                }
+            } else {
+                PreCheckOutcome::Blocked(format!(
                     "Denied by user approval policy ({}).",
                     self.approval_gate.mode().as_str()
-                ),
-            )
-        } else if let Some(block_reason) = self
-            .hook_runner
-            .run_pre_tool(&self.cwd, &tc.name, &arg_summary, cancel.clone())
-            .await
-        {
-            let _ = delta_tx.send(StreamDelta::Status(block_reason.clone()));
-            err_tool_result(tc, block_reason)
+                ))
+            }
         } else {
-            match tc.name.as_str() {
-                "read" => match run_read_tool(tc, &self.cwd, &self.cfg, &self.read_cache).await {
-                    Ok(text) => ok_tool_result(tc, text, None),
-                    Err(e) => err_tool_result(tc, e.to_string()),
-                },
-                "grep" => match run_grep_tool(tc, &self.cwd, &self.cfg).await {
-                    Ok(text) => ok_tool_result(tc, text, None),
-                    Err(e) => err_tool_result(tc, e.to_string()),
-                },
-                "apply_patch" => self.run_apply_patch_tool(tc, delta_tx, cancel).await,
-                "bash" => self.run_bash_tool(tc, cancel).await,
-                other => err_tool_result(tc, format!("Unknown tool '{other}'")),
+            PreCheckOutcome::RunTool {
+                sandbox: BashSandboxMode::Off,
+                allow_escalation: false,
+            }
+        };
+
+        let tr = match pre {
+            PreCheckOutcome::Blocked(reason) => err_tool_result(tc, reason),
+            PreCheckOutcome::RunTool {
+                sandbox,
+                allow_escalation,
+            } => {
+                if let Some(block_reason) = self
+                    .hook_runner
+                    .run_pre_tool(&self.cwd, &tc.name, &arg_summary, cancel.clone())
+                    .await
+                {
+                    let _ = delta_tx.send(StreamDelta::Status(block_reason.clone()));
+                    err_tool_result(tc, block_reason)
+                } else {
+                    match tc.name.as_str() {
+                        "read" => {
+                            match run_read_tool(tc, &self.cwd, &self.cfg, &self.read_cache).await {
+                                Ok(text) => ok_tool_result(tc, text, None),
+                                Err(e) => err_tool_result(tc, e.to_string()),
+                            }
+                        }
+                        "grep" => match run_grep_tool(tc, &self.cwd, &self.cfg).await {
+                            Ok(text) => ok_tool_result(tc, text, None),
+                            Err(e) => err_tool_result(tc, e.to_string()),
+                        },
+                        "apply_patch" => self.run_apply_patch_tool(tc, delta_tx, cancel).await,
+                        "bash" => {
+                            self.run_bash_tool(
+                                tc,
+                                sandbox,
+                                allow_escalation,
+                                &arg_summary,
+                                delta_tx,
+                                cancel,
+                            )
+                            .await
+                        }
+                        other => err_tool_result(tc, format!("Unknown tool '{other}'")),
+                    }
+                }
             }
         };
 
@@ -213,6 +312,7 @@ impl AgentKernel {
                         timeout_sec: self.cfg.bash_timeout_sec,
                         slicer: self.cfg.output_slicer.clone(),
                         log_dir: None,
+                        sandbox: BashSandboxMode::Off,
                     };
                     self.shadow_verifier
                         .on_code_edit(self.verify_state.edit_seq, shadow_opts)
@@ -242,7 +342,15 @@ impl AgentKernel {
         }
     }
 
-    async fn run_bash_tool(&mut self, tc: &ToolCall, cancel: CancellationToken) -> ToolResultData {
+    async fn run_bash_tool(
+        &mut self,
+        tc: &ToolCall,
+        sandbox: BashSandboxMode,
+        allow_escalation: bool,
+        arg_summary: &str,
+        delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+        cancel: CancellationToken,
+    ) -> ToolResultData {
         let command = tc
             .arguments
             .get("command")
@@ -286,66 +394,125 @@ impl AgentKernel {
             timeout_sec,
             slicer: self.cfg.output_slicer.clone(),
             log_dir: None,
+            sandbox,
         };
 
+        let first = self
+            .exec_bash_once(command, opts.clone(), started_edit_seq, cancel.clone())
+            .await;
+
+        let res = match first {
+            BashExecOnce::Backgrounded(bg) => return self.format_bg_result(tc, bg),
+            BashExecOnce::Finished(mut res) => {
+                // Codex-style automatic escalation: if the OS sandbox blocked this command
+                // (e.g. read-only `.git`, blocked network, outside-workspace write), offer 1-click
+                // rerun outside the sandbox.
+                if sandbox == BashSandboxMode::WorkspaceWrite
+                    && allow_escalation
+                    && looks_like_sandbox_denial(&res)
+                    && self.approval_gate.has_interactive_sender()
+                {
+                    let backend = detect_sandbox_backend();
+                    let reason = format!(
+                        "sandbox ({}) blocked execution — rerun unsandboxed?",
+                        backend.as_str()
+                    );
+                    let prefix = suggest_command_prefix(command);
+                    let approved = self
+                        .approval_gate
+                        .request_approval("bash", arg_summary, Some(reason), prefix, cancel.clone())
+                        .await;
+                    if approved {
+                        let _ = delta_tx.send(StreamDelta::Status(
+                            "Re-running command outside sandbox...".into(),
+                        ));
+                        let mut unsandboxed_opts = opts;
+                        unsandboxed_opts.sandbox = BashSandboxMode::Off;
+                        match self
+                            .exec_bash_once(command, unsandboxed_opts, started_edit_seq, cancel)
+                            .await
+                        {
+                            BashExecOnce::Backgrounded(bg) => return self.format_bg_result(tc, bg),
+                            BashExecOnce::Finished(rerun_res) => rerun_res,
+                        }
+                    } else {
+                        if !res.output.is_empty() {
+                            res.output.push('\n');
+                        }
+                        res.output
+                            .push_str("[baekji sandbox] Rerun outside sandbox declined by user.");
+                        res
+                    }
+                } else {
+                    res
+                }
+            }
+        };
+
+        self.update_verify_from_bash(&res, started_edit_seq);
+        ok_tool_result(
+            tc,
+            res.format_tool_output(),
+            Some(json!({
+                "exitCode": res.exit_code,
+                "timedOut": res.timed_out,
+                "truncated": res.truncated,
+            })),
+        )
+    }
+
+    async fn exec_bash_once(
+        &mut self,
+        command: &str,
+        opts: BashOptions,
+        started_edit_seq: u64,
+        cancel: CancellationToken,
+    ) -> BashExecOnce {
         if self.cfg.async_bash.enabled {
             match self
                 .async_bash
                 .run_or_detach(command, opts, started_edit_seq, cancel)
                 .await
             {
-                RunOrDetachOutcome::Finished(res) => {
-                    self.update_verify_from_bash(&res, started_edit_seq);
-                    ok_tool_result(
-                        tc,
-                        res.format_tool_output(),
-                        Some(json!({
-                            "exitCode": res.exit_code,
-                            "timedOut": res.timed_out,
-                            "truncated": res.truncated,
-                        })),
-                    )
-                }
+                RunOrDetachOutcome::Finished(res) => BashExecOnce::Finished(res),
                 RunOrDetachOutcome::Backgrounded {
                     bg_id,
                     elapsed_sec,
                     short_cmd,
                     preview,
-                } => {
-                    self.telemetry.async_detaches += 1;
-                    let mut lines = vec![format!(
-                        "[bg-{bg_id} running (>{elapsed_sec:.1}s)] $ {short_cmd}"
-                    )];
-                    if !preview.is_empty() {
-                        lines.push(preview);
-                    }
-                    lines.push(
-                        "[Continuing in background. Proceed with independent read/grep/apply_patch work; completion output will be pushed automatically when finished — do NOT poll.]"
-                            .to_string(),
-                    );
-                    ok_tool_result(
-                        tc,
-                        lines.join("\n"),
-                        Some(json!({
-                            "status": "backgrounded",
-                            "bgId": bg_id,
-                        })),
-                    )
-                }
+                } => BashExecOnce::Backgrounded(BgLaunchInfo {
+                    bg_id,
+                    elapsed_sec,
+                    short_cmd,
+                    preview,
+                }),
             }
         } else {
-            let res = run_lean_bash(command, &opts, cancel).await;
-            self.update_verify_from_bash(&res, started_edit_seq);
-            ok_tool_result(
-                tc,
-                res.format_tool_output(),
-                Some(json!({
-                    "exitCode": res.exit_code,
-                    "timedOut": res.timed_out,
-                    "truncated": res.truncated,
-                })),
-            )
+            BashExecOnce::Finished(run_lean_bash(command, &opts, cancel).await)
         }
+    }
+
+    fn format_bg_result(&mut self, tc: &ToolCall, bg: BgLaunchInfo) -> ToolResultData {
+        self.telemetry.async_detaches += 1;
+        let mut lines = vec![format!(
+            "[bg-{} running (>{:.1}s)] $ {}",
+            bg.bg_id, bg.elapsed_sec, bg.short_cmd
+        )];
+        if !bg.preview.is_empty() {
+            lines.push(bg.preview);
+        }
+        lines.push(
+            "[Continuing in background. Proceed with independent read/grep/apply_patch work; completion output will be pushed automatically when finished — do NOT poll.]"
+                .to_string(),
+        );
+        ok_tool_result(
+            tc,
+            lines.join("\n"),
+            Some(json!({
+                "status": "backgrounded",
+                "bgId": bg.bg_id,
+            })),
+        )
     }
 
     fn update_verify_from_bash(&mut self, res: &baekji_tools::BashResult, started_edit_seq: u64) {

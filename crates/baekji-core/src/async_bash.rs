@@ -2,13 +2,13 @@ use baekji_tools::bash::{
     BashOptions, BashResult, finalize_bash_output, terminate_foreground_only,
 };
 use baekji_tools::guard::check_destructive_command;
+use baekji_tools::sandbox::build_bash_command;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -111,9 +111,7 @@ impl AsyncBashManager {
 
         let started = Instant::now();
         let short_cmd = summarize_cmd(command, 140);
-        let mut child = match Command::new("bash")
-            .args(["-c", command])
-            .current_dir(&opts.cwd)
+        let mut child = match build_bash_command(command, &opts.cwd, opts.sandbox)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

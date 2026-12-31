@@ -1,4 +1,5 @@
 use crate::guard::{check_destructive_command, is_test_or_verify_command};
+use crate::sandbox::{BashSandboxMode, build_bash_command};
 use crate::slicer::slice_command_output;
 use baekji_protocol::OutputSlicerConfig;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -7,7 +8,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -16,6 +16,7 @@ pub struct BashOptions {
     pub timeout_sec: u64,
     pub slicer: OutputSlicerConfig,
     pub log_dir: Option<PathBuf>,
+    pub sandbox: BashSandboxMode,
 }
 
 impl Default for BashOptions {
@@ -25,6 +26,7 @@ impl Default for BashOptions {
             timeout_sec: 120,
             slicer: OutputSlicerConfig::default(),
             log_dir: None,
+            sandbox: BashSandboxMode::Off,
         }
     }
 }
@@ -232,9 +234,7 @@ pub async fn run_lean_bash(
         return BashResult::blocked(reason);
     }
 
-    let mut child = match Command::new("bash")
-        .args(["-c", command])
-        .current_dir(&opts.cwd)
+    let mut child = match build_bash_command(command, &opts.cwd, opts.sandbox)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

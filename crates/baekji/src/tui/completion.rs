@@ -73,6 +73,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "Read-only diff review (active model or `--claude`)",
     ),
     ("/hooks", "Show active pre_tool & post_edit shell hooks"),
+    (
+        "/permissions",
+        "Show OS sandbox backend & learned prefix rules",
+    ),
     ("/skills", "List discovered SKILL.md entries"),
     ("/copy", "Copy last response to clipboard"),
     (
