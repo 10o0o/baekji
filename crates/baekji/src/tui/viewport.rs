@@ -5,18 +5,19 @@ use crate::tui::question_ui::ActiveQuestionPrompt;
 use anyhow::Result;
 use baekji_core::PermissionRules;
 use baekji_protocol::ApprovalMode;
-use crossterm::cursor::MoveTo;
-use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
-#[cfg(test)]
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
-use ratatui::{Terminal, TerminalOptions, Viewport};
-use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
+use std::io;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Runtime-switchable color palette supporting Dark (default), Light (white terminal),
@@ -158,20 +159,53 @@ pub mod theme {
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TRANSCRIPT_LINES: usize = 6000;
 
-/// Transcript buffer supporting both native terminal scrollback (`Viewport::Inline` + `insert_before`)
-/// and in-memory `TestBackend` rendering for unit tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionAnchor {
+    /// Absolute wrapped-line index inside the latest rendered transcript (`0` = top).
+    pub line_idx: usize,
+    /// Display column (0-based) within the transcript text area.
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: SelectionAnchor,
+    pub head: SelectionAnchor,
+    pub dragging: bool,
+}
+
+impl TextSelection {
+    /// Returns `(start, end)` ordered top-left to bottom-right.
+    pub fn ordered(self) -> (SelectionAnchor, SelectionAnchor) {
+        if (self.anchor.line_idx, self.anchor.col) <= (self.head.line_idx, self.head.col) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+/// Full-screen AlternateScreen transcript buffer with smooth wheel scrolling,
+/// soft-wrap-aware mouse drag selection, and zero-artifact split/fullscreen reflow.
 #[derive(Debug, Default)]
 pub struct Transcript {
     lines: Vec<Line<'static>>,
-    pending_flush: Vec<Line<'static>>,
     /// Distance in visual rows above the bottom (`0` = pinned to latest output).
     scroll_from_bottom: usize,
     last_max_scroll: usize,
+    last_transcript_area: Rect,
+    last_view_start: usize,
+    /// `(plain_text, is_soft_wrap_continuation)` for each wrapped line in the latest render.
+    last_wrapped_plain: Vec<(String, bool)>,
+    selection: Option<TextSelection>,
 }
 
 impl Transcript {
     pub fn push_line(&mut self, line: Line<'static>) {
-        self.pending_flush.push(line.clone());
         self.lines.push(line);
         self.trim_cap();
     }
@@ -180,30 +214,160 @@ impl Transcript {
         if lines.is_empty() {
             return;
         }
-        self.pending_flush.extend(lines.iter().cloned());
         self.lines.extend(lines);
         self.trim_cap();
     }
 
-    pub fn take_pending_flush(&mut self) -> Vec<Line<'static>> {
-        std::mem::take(&mut self.pending_flush)
-    }
-
     pub fn clear(&mut self) {
         self.lines.clear();
-        self.pending_flush.clear();
         self.scroll_from_bottom = 0;
         self.last_max_scroll = 0;
+        self.last_view_start = 0;
+        self.last_wrapped_plain.clear();
+        self.selection = None;
+    }
+
+    pub fn scroll_up(&mut self, rows: usize) {
+        self.scroll_from_bottom = self
+            .scroll_from_bottom
+            .saturating_add(rows)
+            .min(self.last_max_scroll);
+    }
+
+    pub fn scroll_down(&mut self, rows: usize) {
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(rows);
     }
 
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_from_bottom = 0;
     }
 
+    pub fn scroll_badge(&self) -> Option<String> {
+        if self.scroll_from_bottom > 0 {
+            Some(format!("↑{}", self.scroll_from_bottom))
+        } else {
+            None
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    fn screen_to_anchor(&self, col: u16, row: u16) -> Option<SelectionAnchor> {
+        if self.last_wrapped_plain.is_empty() || self.last_transcript_area.height == 0 {
+            return None;
+        }
+        let area = self.last_transcript_area;
+        let clamped_row = row.clamp(area.top(), area.bottom().saturating_sub(1));
+        let rel_y = (clamped_row - area.top()) as usize;
+        let line_idx = (self.last_view_start + rel_y).min(self.last_wrapped_plain.len() - 1);
+        let rel_x = col.saturating_sub(area.left()) as usize;
+        Some(SelectionAnchor {
+            line_idx,
+            col: rel_x,
+        })
+    }
+
+    pub fn start_selection(&mut self, col: u16, row: u16) -> bool {
+        let area = self.last_transcript_area;
+        if row < area.top() || row >= area.bottom() || col < area.left() || col >= area.right() {
+            let had = self.selection.take().is_some();
+            return had;
+        }
+        if let Some(anchor) = self.screen_to_anchor(col, row) {
+            self.selection = Some(TextSelection {
+                anchor,
+                head: anchor,
+                dragging: true,
+            });
+            return true;
+        }
+        false
+    }
+
+    pub fn update_selection(&mut self, col: u16, row: u16) -> bool {
+        let Some(mut sel) = self.selection else {
+            return false;
+        };
+        if !sel.dragging {
+            return false;
+        }
+        let area = self.last_transcript_area;
+        if row < area.top() {
+            self.scroll_up(1);
+        } else if row >= area.bottom() {
+            self.scroll_down(1);
+        }
+        if let Some(head) = self.screen_to_anchor(col, row) {
+            sel.head = head;
+            self.selection = Some(sel);
+            return true;
+        }
+        false
+    }
+
+    /// Finishes an active drag selection, returning the extracted text (joining soft-wrapped
+    /// lines seamlessly without spurious newlines and stripping trailing whitespace).
+    pub fn finish_selection(&mut self) -> Option<String> {
+        let sel = self.selection.as_mut()?;
+        if !sel.dragging {
+            return None;
+        }
+        sel.dragging = false;
+        if sel.is_empty() {
+            self.selection = None;
+            return None;
+        }
+        let text = self.extract_selected_text();
+        if text.as_deref().is_none_or(|t| t.is_empty()) {
+            self.selection = None;
+            return None;
+        }
+        text
+    }
+
+    pub fn extract_selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        if sel.is_empty() || self.last_wrapped_plain.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let last_idx = self.last_wrapped_plain.len() - 1;
+        let s_line = start.line_idx.min(last_idx);
+        let e_line = end.line_idx.min(last_idx);
+
+        let mut out = String::new();
+        for idx in s_line..=e_line {
+            let (plain, is_cont) = &self.last_wrapped_plain[idx];
+            if idx > s_line && !*is_cont {
+                out.push('\n');
+            }
+            let c_start = if idx == s_line { start.col } else { 0 };
+            let c_end = if idx == e_line {
+                end.col.saturating_add(1)
+            } else {
+                usize::MAX
+            };
+            let slice = slice_by_display_cols(plain, c_start, c_end);
+            if idx == e_line || !self.last_wrapped_plain[idx + 1].1 {
+                out.push_str(slice.trim_end());
+            } else {
+                out.push_str(slice);
+            }
+        }
+        Some(out)
+    }
+
     fn trim_cap(&mut self) {
         if self.lines.len() > MAX_TRANSCRIPT_LINES {
             let excess = self.lines.len() - MAX_TRANSCRIPT_LINES;
             self.lines.drain(..excess);
+            self.selection = None;
         }
     }
 }
@@ -245,415 +409,78 @@ pub struct ScreenState<'a> {
     pub permissions_panel: Option<PermissionsPanelView<'a>>,
 }
 
-/// Manages a Codex/Claude-Code-style `Viewport::Inline` terminal with native terminal scrollback.
-/// Bottom-anchored inline TUI terminal backed by `Viewport::Fixed` at the bottom rows of the
-/// terminal (NO `AlternateScreen`, NO mouse capture).
-/// - The input box, status bar, and interactive cards stay pinned to the bottom of the screen
-///   even when the conversation has only a few lines (just like Claude Code / Codex / OpenCode).
-/// - Committed transcript lines write directly above the bottom pane as native UTF-8 + ANSI text,
-///   flowing naturally into native terminal scrollback so wheel scroll, drag-to-copy, and terminal
-///   search work simultaneously at all times with zero CJK spacing bugs.
+/// Alternate-screen full-height TUI terminal (`EnterAlternateScreen` + `EnableMouseCapture`):
+/// - Restores the user's prior shell screen & scrollback 100% cleanly on exit.
+/// - Supports smooth mouse-wheel scrolling AND built-in mouse drag-to-copy (OSC 52 + OS clipboard)
+///   simultaneously, with instant 0ms split <-> fullscreen reflow and zero CJK cell bugs.
 pub struct InlineTerminal {
     term: Terminal<CrosstermBackend<io::Stdout>>,
-    current_height: u16,
-    history_rows: u16,
-    last_term_w: u16,
-    last_term_h: u16,
+    mouse_captured: bool,
 }
 
 impl InlineTerminal {
     pub fn enter() -> Result<Self> {
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
         let mut stdout = io::stdout();
-        crossterm::execute!(stdout, Clear(ClearType::All), MoveTo(0, 0))?;
-        let initial_h = 4u16.min(term_h.max(1));
-        let pane_y = term_h.saturating_sub(initial_h);
-        let term = Terminal::with_options(
-            CrosstermBackend::new(io::stdout()),
-            TerminalOptions {
-                viewport: Viewport::Fixed(Rect::new(0, pane_y, term_w, initial_h)),
-            },
-        )?;
+        crossterm::execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        let term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         Ok(Self {
             term,
-            current_height: initial_h,
-            history_rows: 0,
-            last_term_w: term_w,
-            last_term_h: term_h,
+            mouse_captured: true,
         })
     }
 
     pub fn size(&self) -> io::Result<ratatui::layout::Size> {
-        let (w, h) = crossterm::terminal::size()?;
-        Ok(ratatui::layout::Size::new(w, h))
+        self.term.size()
+    }
+
+    pub fn toggle_mouse_capture(&mut self) -> Result<bool> {
+        let mut stdout = io::stdout();
+        if self.mouse_captured {
+            crossterm::execute!(stdout, DisableMouseCapture)?;
+            self.mouse_captured = false;
+        } else {
+            crossterm::execute!(stdout, EnableMouseCapture)?;
+            self.mouse_captured = true;
+        }
+        Ok(self.mouse_captured)
     }
 
     pub fn clear_all(&mut self, transcript: &mut Transcript) -> Result<()> {
         transcript.clear();
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-        let mut stdout = io::stdout();
-        crossterm::execute!(stdout, Clear(ClearType::All), MoveTo(0, 0))?;
-        self.current_height = 4u16.min(term_h.max(1));
-        self.history_rows = 0;
-        self.last_term_w = term_w;
-        self.last_term_h = term_h;
-        let pane_y = term_h.saturating_sub(self.current_height);
-        self.term = Terminal::with_options(
-            CrosstermBackend::new(io::stdout()),
-            TerminalOptions {
-                viewport: Viewport::Fixed(Rect::new(0, pane_y, term_w, self.current_height)),
-            },
-        )?;
+        self.term.clear()?;
         Ok(())
     }
 
     pub fn suspend_for_external_io(&mut self) -> Result<()> {
-        self.clear_bottom_pane(self.last_term_h)?;
-        let resume_y = self.history_rows.min(self.last_term_h.saturating_sub(1));
         let mut stdout = io::stdout();
-        crossterm::execute!(stdout, MoveTo(0, resume_y))?;
+        let _ = crossterm::execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
         let _ = self.term.show_cursor();
         Ok(())
     }
 
     pub fn resume_after_external_io(&mut self) -> Result<()> {
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-        let (_, cur_y) = crossterm::cursor::position().unwrap_or((0, self.history_rows));
-        self.current_height = 4u16.min(term_h.max(1));
-        self.last_term_w = term_w;
-        self.last_term_h = term_h;
-        let max_hist = term_h.saturating_sub(self.current_height);
-        if cur_y > max_hist {
-            let extra = (cur_y - max_hist) as usize;
-            let mut stdout = io::stdout();
-            let mut seq = String::new();
-            let _ = write!(seq, "\x1b[{};1H{}", term_h.max(1), "\n".repeat(extra));
-            stdout.write_all(seq.as_bytes())?;
-            stdout.flush()?;
-            self.history_rows = max_hist;
+        let mut stdout = io::stdout();
+        if self.mouse_captured {
+            crossterm::execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         } else {
-            self.history_rows = cur_y;
+            crossterm::execute!(stdout, EnterAlternateScreen)?;
         }
-        self.term = Terminal::with_options(
-            CrosstermBackend::new(io::stdout()),
-            TerminalOptions {
-                viewport: Viewport::Fixed(Rect::new(0, max_hist, term_w, self.current_height)),
-            },
-        )?;
+        self.term.clear()?;
         Ok(())
     }
 
     pub fn finish_cleanly(&mut self) -> Result<()> {
-        let _ = self.clear_bottom_pane(self.last_term_h);
-        let exit_y = self.history_rows.min(self.last_term_h.saturating_sub(1));
         let mut stdout = io::stdout();
-        let _ = crossterm::execute!(stdout, MoveTo(0, exit_y));
+        let _ = crossterm::execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
         let _ = self.term.show_cursor();
         Ok(())
     }
 
     pub fn draw(&mut self, transcript: &mut Transcript, state: &ScreenState<'_>) -> Result<()> {
-        let _ = crossterm::execute!(io::stdout(), BeginSynchronizedUpdate);
-        let res = self.draw_inner(transcript, state);
-        let _ = crossterm::execute!(io::stdout(), EndSynchronizedUpdate);
-        res
-    }
-
-    fn clear_bottom_pane(&self, term_h: u16) -> Result<()> {
-        let old_top = self
-            .last_term_h
-            .saturating_sub(self.current_height)
-            .min(term_h.saturating_sub(1));
-        let mut stdout = io::stdout();
-        crossterm::execute!(stdout, MoveTo(0, old_top), Clear(ClearType::FromCursorDown))?;
-        Ok(())
-    }
-
-    /// Reflows the entire in-memory transcript cleanly whenever terminal width or height changes
-    /// (e.g. split pane <-> fullscreen), clearing stale hard-wrapped lines & ghost borders and
-    /// re-anchoring the bottom pane at `(0, term_h - desired_h)`.
-    fn reflow_all_history(
-        &mut self,
-        all_lines: &[Line<'static>],
-        term_w: u16,
-        term_h: u16,
-        desired_h: u16,
-    ) -> Result<()> {
-        let new_max_hist = term_h.saturating_sub(desired_h);
-        let (out, next_history_rows) = build_reflow_sequence(all_lines, term_w, term_h, desired_h);
-        let mut stdout = io::stdout();
-        stdout.write_all(out.as_bytes())?;
-        stdout.flush()?;
-
-        self.history_rows = next_history_rows;
-        self.current_height = desired_h;
-        self.last_term_w = term_w;
-        self.last_term_h = term_h;
-        self.term = Terminal::with_options(
-            CrosstermBackend::new(io::stdout()),
-            TerminalOptions {
-                viewport: Viewport::Fixed(Rect::new(0, new_max_hist, term_w, desired_h)),
-            },
-        )?;
-        Ok(())
-    }
-
-    /// Flushes newly committed lines above the bottom-anchored pane (and/or resizes/repositions
-    /// the bottom pane) in a single atomic write so history grows naturally from the top while the
-    /// input box & status bar remain pinned to the bottom of the screen at all times.
-    fn sync_history_and_pane(
-        &mut self,
-        lines: &[Line<'static>],
-        term_w: u16,
-        term_h: u16,
-        desired_h: u16,
-    ) -> Result<()> {
-        let pane_changed = desired_h != self.current_height;
-        if lines.is_empty() && !pane_changed {
-            return Ok(());
-        }
-
-        let old_top = self
-            .last_term_h
-            .saturating_sub(self.current_height)
-            .min(term_h.saturating_sub(1));
-        let new_max_hist = term_h.saturating_sub(desired_h);
-        let start_row = self.history_rows.min(term_h.saturating_sub(1));
-
-        let mut out = String::with_capacity(lines.len().saturating_mul(96) + 64);
-        // 1. Erase previous bottom pane completely so history writes cleanly over blank cells.
-        let _ = write!(out, "\x1b[{};1H\x1b[J", old_top + 1);
-
-        let (next_history_rows, extra_scroll) =
-            compute_bottom_scroll_plan(start_row, lines.len(), term_h, desired_h);
-
-        if !lines.is_empty() {
-            // 2. Write committed ANSI lines starting right after previous history row.
-            let _ = write!(out, "\x1b[{};1H", start_row + 1);
-            for line in lines {
-                format_line_ansi_into(line, " ", &mut out);
-                out.push_str("\r\n");
-            }
-        }
-
-        if extra_scroll > 0 {
-            // 3. Scroll up naturally at the bottom row so overflow pushes into native scrollback
-            //    and leaves `desired_h` clean rows for the bottom-pinned pane.
-            let _ = write!(out, "\x1b[{};1H", term_h.max(1));
-            for _ in 0..extra_scroll {
-                out.push('\n');
-            }
-        }
-
-        let mut stdout = io::stdout();
-        stdout.write_all(out.as_bytes())?;
-        stdout.flush()?;
-
-        self.history_rows = next_history_rows;
-        self.current_height = desired_h;
-        self.last_term_w = term_w;
-        self.last_term_h = term_h;
-        self.term = Terminal::with_options(
-            CrosstermBackend::new(io::stdout()),
-            TerminalOptions {
-                viewport: Viewport::Fixed(Rect::new(0, new_max_hist, term_w, desired_h)),
-            },
-        )?;
-        Ok(())
-    }
-
-    fn draw_inner(&mut self, transcript: &mut Transcript, state: &ScreenState<'_>) -> Result<()> {
-        let size = self.size()?;
-        let term_w = size.width;
-        let term_h = size.height;
-
-        // 1. Compute exact needed height for the bottom-anchored live region.
-        let padded_width = term_w.saturating_sub(2).max(10);
-        let input_text_width = padded_width.saturating_sub(4).max(4);
-        let (_, _, visual_input_rows) = state.input.visual_cursor_and_rows(input_text_width);
-        let max_input_rows = if state.busy { 4 } else { 6 };
-        let input_box_height = visual_input_rows.clamp(1, max_input_rows) + 2;
-
-        let perm_height = state
-            .permissions_panel
-            .map(|p| p.panel.desired_height(p.rules))
-            .unwrap_or(0);
-        let question_height = if perm_height > 0 {
-            0u16
-        } else {
-            state
-                .pending_question
-                .map(|q| q.desired_height())
-                .unwrap_or(0)
-        };
-        let approval_height = if perm_height > 0 || question_height > 0 {
-            0u16
-        } else {
-            match state.pending_approval {
-                Some(view) if view.reason.is_some() => 6u16,
-                Some(_) => 5u16,
-                None => 0u16,
-            }
-        };
-        let pop_height = if perm_height == 0 && question_height == 0 && approval_height == 0 {
-            state
-                .completion
-                .map(|pop| (pop.items.len() as u16).clamp(1, 7) + 2)
-                .unwrap_or(0)
-        } else {
-            0u16
-        };
-        let activity_height =
-            if state.busy && perm_height == 0 && question_height == 0 && approval_height == 0 {
-                1u16
-            } else {
-                0u16
-            };
-
-        let mut live_wrapped: Vec<Line<'static>> = Vec::new();
-        if state.busy {
-            let content_w = term_w.saturating_sub(2).max(4) as usize;
-            for line in state.live_preview {
-                wrap_styled_line(line, content_w, &mut live_wrapped);
-            }
-            if !state.live_tail.is_empty() {
-                let live = Line::from(vec![
-                    Span::styled(state.live_tail.clone(), Style::default().fg(theme::text())),
-                    Span::styled("▍", Style::default().fg(theme::accent())),
-                ]);
-                wrap_styled_line(&live, content_w, &mut live_wrapped);
-            }
-            if live_wrapped.len() > 14 {
-                let start = live_wrapped.len() - 14;
-                live_wrapped = live_wrapped[start..].to_vec();
-            }
-        }
-        let live_height = live_wrapped.len() as u16;
-
-        let desired_h = (live_height
-            + activity_height
-            + perm_height
-            + question_height
-            + approval_height
-            + pop_height
-            + input_box_height
-            + 1)
-        .min(term_h.saturating_sub(1).max(4))
-        .max(4);
-
-        // 2. If terminal dimensions changed (split <-> fullscreen), reflow the entire transcript
-        //    at the new width so lines never stay stuck at narrow split wrapping.
-        let pending = transcript.take_pending_flush();
-        let resized = term_w != self.last_term_w || term_h != self.last_term_h;
-        if resized && term_w >= 8 {
-            self.reflow_all_history(&transcript.lines, term_w, term_h, desired_h)?;
-        } else {
-            let mut wrapped: Vec<Line<'static>> = Vec::new();
-            if !pending.is_empty() && term_w >= 8 {
-                let content_w = term_w.saturating_sub(2).max(4) as usize;
-                wrapped.reserve(pending.len());
-                for line in &pending {
-                    wrap_styled_line(line, content_w, &mut wrapped);
-                }
-            }
-            self.sync_history_and_pane(&wrapped, term_w, term_h, desired_h)?;
-        }
-
-        // 3. Render only the compact live bottom area inside `Viewport::Inline`.
-        self.term.draw(|frame| {
-            let area = frame.area();
-            if area.height < 4 || area.width < 24 {
-                let msg = Paragraph::new("Terminal too small (min 24x4)")
-                    .style(Style::default().fg(theme::muted()));
-                frame.render_widget(msg, area);
-                return;
-            }
-
-            let mut constraints = Vec::new();
-            if live_height > 0 {
-                constraints.push(Constraint::Length(live_height));
-            }
-            if activity_height > 0 {
-                constraints.push(Constraint::Length(activity_height));
-            }
-            if perm_height > 0 {
-                constraints.push(Constraint::Length(perm_height));
-            } else if question_height > 0 {
-                constraints.push(Constraint::Length(question_height));
-            } else if approval_height > 0 {
-                constraints.push(Constraint::Length(approval_height));
-            }
-            if pop_height > 0 {
-                constraints.push(Constraint::Length(pop_height));
-            }
-            constraints.push(Constraint::Length(input_box_height));
-            constraints.push(Constraint::Length(1));
-
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints(constraints)
-                .split(area);
-
-            let mut idx = 0usize;
-            if live_height > 0 {
-                frame.render_widget(
-                    Paragraph::new(live_wrapped.clone()),
-                    inset_h(chunks[idx], 1),
-                );
-                idx += 1;
-            }
-            if activity_height > 0 {
-                render_activity_bar(
-                    frame,
-                    inset_h(chunks[idx], 1),
-                    state.spinner_tick,
-                    &state.live_headline,
-                    state.queued_count,
-                );
-                idx += 1;
-            }
-            if perm_height > 0
-                && let Some(p) = state.permissions_panel
-            {
-                render_permissions_card(frame, inset_h(chunks[idx], 1), p);
-                idx += 1;
-            } else if question_height > 0
-                && let Some(q) = state.pending_question
-            {
-                render_question_card(frame, inset_h(chunks[idx], 1), q);
-                idx += 1;
-            } else if approval_height > 0
-                && let Some(view) = state.pending_approval
-            {
-                render_approval_card(frame, inset_h(chunks[idx], 1), view);
-                idx += 1;
-            }
-            if pop_height > 0
-                && let Some(pop) = state.completion
-            {
-                render_completion_popup(frame, inset_h(chunks[idx], 1), pop);
-                idx += 1;
-            }
-            if idx < chunks.len() {
-                render_prompt_box(frame, inset_h(chunks[idx], 1), state);
-                idx += 1;
-            }
-            if idx < chunks.len() {
-                render_footer_bar(
-                    frame,
-                    inset_h(chunks[idx], 1),
-                    &state.status_left,
-                    &state.status_right,
-                    state.busy,
-                    state.status_warn,
-                );
-            }
-        })?;
-        Ok(())
+        draw_screen(&mut self.term, transcript, state)
     }
 }
 
-#[cfg(test)]
 pub fn draw_screen<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     transcript: &mut Transcript,
@@ -811,7 +638,6 @@ fn inset_h(area: Rect, pad: u16) -> Rect {
     }
 }
 
-#[cfg(test)]
 fn render_transcript(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
@@ -827,21 +653,21 @@ fn render_transcript(
     let width = text_area.width as usize;
     let height = text_area.height as usize;
 
-    let mut wrapped: Vec<Line<'static>> =
+    let mut wrapped: Vec<(Line<'static>, bool)> =
         Vec::with_capacity(transcript.lines.len() + live_preview.len() + 2);
     for line in &transcript.lines {
-        wrap_styled_line(line, width, &mut wrapped);
+        wrap_styled_line_tracked(line, width, &mut wrapped);
     }
     if busy {
         for line in live_preview {
-            wrap_styled_line(line, width, &mut wrapped);
+            wrap_styled_line_tracked(line, width, &mut wrapped);
         }
         if !live_tail.is_empty() {
             let live = Line::from(vec![
                 Span::styled(live_tail.to_string(), Style::default().fg(theme::text())),
                 Span::styled("▍", Style::default().fg(theme::accent())),
             ]);
-            wrap_styled_line(&live, width, &mut wrapped);
+            wrap_styled_line_tracked(&live, width, &mut wrapped);
         }
     }
 
@@ -852,7 +678,30 @@ fn render_transcript(
 
     let scroll_y = max_scroll.saturating_sub(transcript.scroll_from_bottom);
     let end = (scroll_y + height).min(total_visual_rows);
-    let slice: Vec<Line<'static>> = wrapped[scroll_y..end].to_vec();
+
+    transcript.last_transcript_area = text_area;
+    transcript.last_view_start = scroll_y;
+    transcript.last_wrapped_plain = wrapped
+        .iter()
+        .map(|(l, cont)| {
+            let plain: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            (plain, *cont)
+        })
+        .collect();
+
+    let sel = transcript.selection.filter(|s| !s.is_empty());
+    let slice: Vec<Line<'static>> = wrapped[scroll_y..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, (line, _))| {
+            let abs_idx = scroll_y + offset;
+            if let Some(s) = sel {
+                apply_selection_highlight(line, abs_idx, s)
+            } else {
+                line.clone()
+            }
+        })
+        .collect();
 
     frame.render_widget(Paragraph::new(slice), text_area);
 
@@ -869,13 +718,18 @@ fn render_transcript(
     }
 }
 
-fn wrap_styled_line(line: &Line<'_>, max_width: usize, out: &mut Vec<Line<'static>>) {
+fn wrap_styled_line_tracked(
+    line: &Line<'_>,
+    max_width: usize,
+    out: &mut Vec<(Line<'static>, bool)>,
+) {
     if line.spans.is_empty() {
-        out.push(Line::from(""));
+        out.push((Line::from(""), false));
         return;
     }
     let mut cur_spans: Vec<Span<'static>> = Vec::new();
     let mut cur_width: usize = 0;
+    let mut is_cont = false;
 
     for span in &line.spans {
         let style = span.style;
@@ -886,7 +740,8 @@ fn wrap_styled_line(line: &Line<'_>, max_width: usize, out: &mut Vec<Line<'stati
                 if !chunk.is_empty() {
                     cur_spans.push(Span::styled(std::mem::take(&mut chunk), style));
                 }
-                out.push(Line::from(std::mem::take(&mut cur_spans)));
+                out.push((Line::from(std::mem::take(&mut cur_spans)), is_cont));
+                is_cont = true;
                 cur_width = 0;
             }
             chunk.push(ch);
@@ -896,7 +751,87 @@ fn wrap_styled_line(line: &Line<'_>, max_width: usize, out: &mut Vec<Line<'stati
             cur_spans.push(Span::styled(chunk, style));
         }
     }
-    out.push(Line::from(cur_spans));
+    out.push((Line::from(cur_spans), is_cont));
+}
+
+fn wrap_styled_line(line: &Line<'_>, max_width: usize, out: &mut Vec<Line<'static>>) {
+    let mut tracked = Vec::new();
+    wrap_styled_line_tracked(line, max_width, &mut tracked);
+    out.extend(tracked.into_iter().map(|(l, _)| l));
+}
+
+fn slice_by_display_cols(s: &str, col_start: usize, col_end: usize) -> &str {
+    if col_start >= col_end {
+        return "";
+    }
+    let mut col = 0usize;
+    let mut byte_start = None;
+    let mut byte_end = s.len();
+    for (idx, ch) in s.char_indices() {
+        let cw = ch.width().unwrap_or(1);
+        let next_col = col + cw;
+        if byte_start.is_none() && next_col > col_start {
+            byte_start = Some(idx);
+        }
+        if col >= col_end {
+            byte_end = idx;
+            break;
+        }
+        col = next_col;
+    }
+    match byte_start {
+        Some(bs) if bs <= byte_end => &s[bs..byte_end],
+        _ => "",
+    }
+}
+
+fn apply_selection_highlight(
+    line: &Line<'static>,
+    abs_idx: usize,
+    sel: TextSelection,
+) -> Line<'static> {
+    let (start, end) = sel.ordered();
+    if abs_idx < start.line_idx || abs_idx > end.line_idx {
+        return line.clone();
+    }
+    let col_start = if abs_idx == start.line_idx {
+        start.col
+    } else {
+        0
+    };
+    let col_end = if abs_idx == end.line_idx {
+        end.col.saturating_add(1)
+    } else {
+        usize::MAX
+    };
+    let hl_style = Style::default()
+        .fg(Color::Black)
+        .bg(theme::accent())
+        .add_modifier(Modifier::BOLD);
+
+    let mut out_spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len() + 2);
+    let mut col = 0usize;
+    for span in &line.spans {
+        let mut buf = String::new();
+        let mut buf_hl = false;
+        for ch in span.content.chars() {
+            let cw = ch.width().unwrap_or(1);
+            let ch_end = col + cw;
+            let in_sel = ch_end > col_start && col < col_end;
+            if !buf.is_empty() && in_sel != buf_hl {
+                let st = if buf_hl { hl_style } else { span.style };
+                out_spans.push(Span::styled(std::mem::take(&mut buf), st));
+            }
+            buf_hl = in_sel;
+            buf.push(ch);
+            col = ch_end;
+        }
+        if !buf.is_empty() {
+            let st = if buf_hl { hl_style } else { span.style };
+            out_spans.push(Span::styled(buf, st));
+        }
+    }
+    Line::from(out_spans)
 }
 
 fn render_activity_bar(
@@ -1490,198 +1425,63 @@ fn pad_or_truncate(s: &str, width: usize) -> String {
     }
 }
 
-/// Builds the atomic ANSI sequence that clears stale narrow/ghost lines (`\x1b[3J\x1b[2J\x1b[H`)
-/// and reflows `all_lines` cleanly to `term_w`, returning `(ansi_output, next_history_rows)`.
-fn build_reflow_sequence(
-    all_lines: &[Line<'static>],
-    term_w: u16,
-    term_h: u16,
-    desired_h: u16,
-) -> (String, u16) {
-    let content_w = term_w.saturating_sub(2).max(4) as usize;
-    let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(all_lines.len());
-    for line in all_lines {
-        wrap_styled_line(line, content_w, &mut wrapped);
-    }
-
-    let (next_history_rows, extra_scroll) =
-        compute_bottom_scroll_plan(0, wrapped.len(), term_h, desired_h);
-
-    let mut out = String::with_capacity(wrapped.len().saturating_mul(96) + 32);
-    out.push_str("\x1b[3J\x1b[2J\x1b[H");
-    for line in &wrapped {
-        format_line_ansi_into(line, " ", &mut out);
-        out.push_str("\r\n");
-    }
-    if extra_scroll > 0 {
-        let _ = write!(out, "\x1b[{};1H", term_h.max(1));
-        for _ in 0..extra_scroll {
-            out.push('\n');
-        }
-    }
-    (out, next_history_rows)
-}
-
-/// Computes `(next_history_rows, extra_bottom_scroll_lines)` after writing `new_lines` starting at
-/// `start_row` on a terminal of height `term_h` whose bottom `desired_h` rows are reserved for the
-/// bottom-anchored input/status pane.
-fn compute_bottom_scroll_plan(
-    start_row: u16,
-    new_lines: usize,
-    term_h: u16,
-    desired_h: u16,
-) -> (u16, usize) {
-    let max_hist = term_h.saturating_sub(desired_h) as usize;
-    let end_row = (start_row as usize).saturating_add(new_lines);
-    let actual_cursor_row = end_row.min(term_h.saturating_sub(1) as usize);
-    let extra_scroll = actual_cursor_row.saturating_sub(max_hist);
-    let next_history_rows = end_row.min(max_hist) as u16;
-    (next_history_rows, extra_scroll)
-}
-
-/// Serializes a `ratatui::text::Line` into exact UTF-8 + ANSI SGR escape sequences without
-/// converting through `Buffer` cells (preserving CJK double-width glyphs and avoiding right-pad).
-fn format_line_ansi_into(line: &Line<'_>, left_pad: &str, out: &mut String) {
-    if !left_pad.is_empty() {
-        out.push_str(left_pad);
-    }
-    for span in &line.spans {
-        if span.content.is_empty() {
-            continue;
-        }
-        let style = line.style.patch(span.style);
-        let has_style = write_sgr_style(style, out);
-        for ch in span.content.chars() {
-            if ch != '\r' && ch != '\n' {
-                out.push(ch);
-            }
-        }
-        if has_style {
-            out.push_str("\x1b[0m");
-        }
-    }
-}
-
-fn write_sgr_style(style: Style, out: &mut String) -> bool {
-    let mut codes: Vec<String> = Vec::new();
-    let mods = style.add_modifier;
-    if mods.contains(Modifier::BOLD) {
-        codes.push("1".into());
-    }
-    if mods.contains(Modifier::DIM) {
-        codes.push("2".into());
-    }
-    if mods.contains(Modifier::ITALIC) {
-        codes.push("3".into());
-    }
-    if mods.contains(Modifier::UNDERLINED) {
-        codes.push("4".into());
-    }
-    if mods.contains(Modifier::REVERSED) {
-        codes.push("7".into());
-    }
-    if mods.contains(Modifier::CROSSED_OUT) {
-        codes.push("9".into());
-    }
-    if let Some(fg) = style.fg
-        && let Some(code) = ansi_color_code(fg, false)
-    {
-        codes.push(code);
-    }
-    if let Some(bg) = style.bg
-        && let Some(code) = ansi_color_code(bg, true)
-    {
-        codes.push(code);
-    }
-    if codes.is_empty() {
-        return false;
-    }
-    let _ = write!(out, "\x1b[{}m", codes.join(";"));
-    true
-}
-
-fn ansi_color_code(color: Color, is_bg: bool) -> Option<String> {
-    let base = if is_bg { 40 } else { 30 };
-    let bright = if is_bg { 100 } else { 90 };
-    match color {
-        Color::Reset => None,
-        Color::Black => Some((base).to_string()),
-        Color::Red => Some((base + 1).to_string()),
-        Color::Green => Some((base + 2).to_string()),
-        Color::Yellow => Some((base + 3).to_string()),
-        Color::Blue => Some((base + 4).to_string()),
-        Color::Magenta => Some((base + 5).to_string()),
-        Color::Cyan => Some((base + 6).to_string()),
-        Color::Gray => Some((base + 7).to_string()),
-        Color::DarkGray => Some((bright).to_string()),
-        Color::LightRed => Some((bright + 1).to_string()),
-        Color::LightGreen => Some((bright + 2).to_string()),
-        Color::LightYellow => Some((bright + 3).to_string()),
-        Color::LightBlue => Some((bright + 4).to_string()),
-        Color::LightMagenta => Some((bright + 5).to_string()),
-        Color::LightCyan => Some((bright + 6).to_string()),
-        Color::White => Some((bright + 7).to_string()),
-        Color::Indexed(n) => Some(format!("{};5;{n}", if is_bg { 48 } else { 38 })),
-        Color::Rgb(r, g, b) => Some(format!("{};2;{r};{g};{b}", if is_bg { 48 } else { 38 })),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ansi_scrollback_serializer_preserves_korean_without_extra_spaces() {
-        let line = Line::from(vec![
-            Span::styled(
-                "확인한 값 (6-2 \"번호 기록\" 단계)",
-                Style::default()
-                    .fg(Color::Rgb(120, 175, 255))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" · "),
-            Span::styled("이미지", Style::default().fg(Color::Yellow)),
-        ]);
-        let mut out = String::new();
-        format_line_ansi_into(&line, " ", &mut out);
-        assert!(out.starts_with(' '));
-        assert!(out.contains("확인한 값 (6-2 \"번호 기록\" 단계)"));
-        assert!(out.contains("이미지"));
-        assert!(!out.contains("확 인"));
-        assert!(!out.contains("이 미 지"));
-        assert!(out.contains("\x1b[1;38;2;120;175;255m"));
-        assert!(out.ends_with("\x1b[0m"));
-    }
+    fn drag_selection_extracts_korean_and_joins_soft_wraps_cleanly() {
+        let mut t = Transcript {
+            last_transcript_area: Rect::new(1, 0, 40, 10),
+            last_view_start: 0,
+            last_wrapped_plain: vec![
+                ("한글 테스트 문장".to_string(), false),
+                ("이어지는 줄입니다".to_string(), true),
+                ("다음 문단".to_string(), false),
+            ],
+            ..Default::default()
+        };
 
-    #[test]
-    fn bottom_scroll_plan_pins_pane_and_scrolls_overflow_exactly() {
-        // term_h = 10, desired_h = 4 -> history area is rows 0..6 (max_hist = 6)
-        assert_eq!(compute_bottom_scroll_plan(0, 3, 10, 4), (3, 0));
-        assert_eq!(compute_bottom_scroll_plan(3, 3, 10, 4), (6, 0));
-        // Overflow by 2 rows (6 + 2 = 8 -> scroll 2 so last line lands on row 5)
-        assert_eq!(compute_bottom_scroll_plan(6, 2, 10, 4), (6, 2));
-        // Reaching or exceeding terminal bottom (last `\r\n` already scrolled 1 -> need desired_h - 1 = 3)
-        assert_eq!(compute_bottom_scroll_plan(6, 4, 10, 4), (6, 3));
-        assert_eq!(compute_bottom_scroll_plan(6, 15, 10, 4), (6, 3));
-        // Pane grows (4 -> 7, max_hist = 3) with 0 new lines while history was at 6 -> scroll 3
-        assert_eq!(compute_bottom_scroll_plan(6, 0, 10, 7), (3, 3));
-        // Pane shrinks (7 -> 4, max_hist = 6) with 0 new lines while history was at 3 -> stay at 3, 0 scroll
-        assert_eq!(compute_bottom_scroll_plan(3, 0, 10, 4), (3, 0));
-    }
+        // Drag from col 5 ("테") on line 0 across soft-wrapped line 1 to col 3 ("음") on line 2
+        assert!(t.start_selection(6, 0));
+        assert!(t.update_selection(4, 2));
+        let extracted = t.finish_selection().unwrap();
+        assert_eq!(extracted, "테스트 문장이어지는 줄입니다\n다음");
 
-    #[test]
-    fn reflow_sequence_restores_full_width_after_narrow_split() {
-        let long_line = Line::from(
-            "This is a long sentence that wraps into multiple lines in a narrow split pane and must unwrap cleanly back to a single line in fullscreen.",
+        // Reversed drag (bottom-right to top-left) produces the exact same text
+        assert!(t.start_selection(4, 2));
+        assert!(t.update_selection(6, 0));
+        assert_eq!(
+            t.finish_selection().unwrap(),
+            "테스트 문장이어지는 줄입니다\n다음"
         );
-        let (narrow_out, narrow_rows) =
-            build_reflow_sequence(std::slice::from_ref(&long_line), 40, 20, 4);
-        let (wide_out, wide_rows) =
-            build_reflow_sequence(std::slice::from_ref(&long_line), 160, 20, 4);
+    }
 
-        assert!(narrow_out.starts_with("\x1b[3J\x1b[2J\x1b[H"));
-        assert!(wide_out.starts_with("\x1b[3J\x1b[2J\x1b[H"));
-        assert!(narrow_rows >= 3, "narrow split should wrap across rows");
-        assert_eq!(wide_rows, 1, "fullscreen reflow must unwrap back to 1 row");
+    #[test]
+    fn selection_highlight_preserves_full_line_text() {
+        let line = Line::from(vec![
+            Span::raw("hello "),
+            Span::styled("한글", Style::default().fg(Color::Yellow)),
+            Span::raw(" world"),
+        ]);
+        let sel = TextSelection {
+            anchor: SelectionAnchor {
+                line_idx: 0,
+                col: 6,
+            },
+            head: SelectionAnchor {
+                line_idx: 0,
+                col: 9,
+            },
+            dragging: false,
+        };
+        let hl = apply_selection_highlight(&line, 0, sel);
+        let text: String = hl.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "hello 한글 world");
+        assert!(
+            hl.spans
+                .iter()
+                .any(|s| s.content == "한글" && s.style.bg == Some(theme::accent()))
+        );
     }
 }

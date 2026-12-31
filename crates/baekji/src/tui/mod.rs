@@ -17,15 +17,15 @@ use baekji_protocol::{ApprovalMode, StreamDelta, UserPreferences};
 use baekji_providers::{AuthStore, OpenAiPkceClient};
 use base64::Engine as _;
 use commands::{
-    SlashOutcome, handle_slash_command, run_user_shell_escape, save_kernel_preferences,
-    try_handle_busy_slash_command,
+    SlashOutcome, copy_to_clipboard, handle_slash_command, run_user_shell_escape,
+    save_kernel_preferences, try_handle_busy_slash_command,
 };
 use completion::{CompletionPopup, FileIndex, compute_completion};
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, EventStream, KeyCode,
+    KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use futures::StreamExt;
 use input::{InputBuffer, PromptHistory};
 use permissions_ui::{ActivePermissionsPanel, PermissionsAction};
@@ -65,7 +65,12 @@ impl TerminalGuard {
             return;
         }
         let mut stdout = io::stdout();
-        let _ = crossterm::execute!(stdout, DisableBracketedPaste);
+        let _ = crossterm::execute!(
+            stdout,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
         self.suspended = true;
     }
@@ -175,7 +180,6 @@ async fn tui_loop(
     };
     let mut events = EventStream::new();
     let mut dirty = true;
-    let mut resize_debounce: Option<Instant> = None;
 
     let repo_loc = detect_repo_location(kernel.cwd());
     push_welcome_card(&mut transcript, kernel, auth_store, &catalog, &repo_loc);
@@ -242,6 +246,7 @@ async fn tui_loop(
             let hdr = build_header_parts(kernel, &catalog, &repo_loc);
             let screen = build_idle_screen(
                 kernel,
+                &transcript,
                 &input,
                 secret_prompt_provider.as_deref(),
                 if active_permissions.is_none() {
@@ -302,15 +307,6 @@ async fn tui_loop(
                 continue;
             }
             () = async {
-                if let Some(deadline) = resize_debounce {
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-                }
-            }, if resize_debounce.is_some() => {
-                resize_debounce = None;
-                dirty = true;
-                continue;
-            }
-            () = async {
                 if let Some(deadline) = hint_deadline {
                     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                 }
@@ -337,12 +333,14 @@ async fn tui_loop(
         };
 
         if matches!(ev, Event::Resize(_, _)) {
-            resize_debounce = Some(Instant::now() + Duration::from_millis(60));
+            dirty = true;
             continue;
         }
-        if resize_debounce.is_some() {
-            resize_debounce = None;
-            dirty = true;
+        if let Event::Mouse(m) = ev {
+            if handle_mouse_event(&mut transcript, m, &mut status_note) {
+                dirty = true;
+            }
+            continue;
         }
 
         let hdr = build_header_parts(kernel, &catalog, &repo_loc);
@@ -576,15 +574,32 @@ async fn tui_loop(
                 }
                 match handle_idle_key(&mut input, &mut history, key) {
                     IdleAction::Continue => {
+                        transcript.clear_selection();
                         last_empty_esc = None;
                         last_empty_ctrl_c = None;
                         popup =
                             compute_completion(&input, kernel, auth_store, &catalog, &file_index);
                     }
+                    IdleAction::ScrollUp(n) => {
+                        transcript.scroll_up(n);
+                    }
+                    IdleAction::ScrollDown(n) => {
+                        transcript.scroll_down(n);
+                    }
                     IdleAction::CtrlC => {
                         last_empty_esc = None;
                         popup = None;
-                        if !input.is_empty() {
+                        if transcript.has_selection() {
+                            if let Some(sel_txt) = transcript.extract_selected_text() {
+                                copy_to_clipboard(&sel_txt);
+                                status_note = format!(
+                                    "Copied {} chars to clipboard",
+                                    sel_txt.chars().count()
+                                );
+                            }
+                            transcript.clear_selection();
+                            last_empty_ctrl_c = None;
+                        } else if !input.is_empty() {
                             input.clear();
                             history.reset_nav();
                             pending_images.clear();
@@ -906,6 +921,19 @@ async fn process_submitted_input(
                     "Thinking trace: ON".into()
                 } else {
                     "Thinking trace: OFF".into()
+                };
+                transcript.push_line(Line::from(Span::styled(
+                    format!("  ℹ {status_note}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+                transcript.scroll_to_bottom();
+            }
+            SlashOutcome::ToggleMouse => {
+                let enabled = terminal.toggle_mouse_capture()?;
+                *status_note = if enabled {
+                    "Mouse scroll & drag-copy: ON".into()
+                } else {
+                    "Mouse capture: OFF (raw terminal selection)".into()
                 };
                 transcript.push_line(Line::from(Span::styled(
                     format!("  ℹ {status_note}"),
@@ -1482,6 +1510,16 @@ async fn run_agent_turn(
                                             SlashOutcome::ToggleTrace => {
                                                 *show_trace = !*show_trace;
                                             }
+                                            SlashOutcome::ToggleMouse => {
+                                                if let Ok(enabled) = terminal.toggle_mouse_capture()
+                                                {
+                                                    live_headline = if enabled {
+                                                        "Mouse scroll & drag-copy: ON".into()
+                                                    } else {
+                                                        "Mouse capture: OFF".into()
+                                                    };
+                                                }
+                                            }
                                             SlashOutcome::SetTheme(m) => {
                                                 theme::set_mode(m);
                                                 transcript.push_line(Line::from(Span::styled(
@@ -1502,6 +1540,13 @@ async fn run_agent_turn(
                                         )));
                                     }
                                 }
+                            }
+                        }
+                        Event::Mouse(m) => {
+                            let mut toast = String::new();
+                            handle_mouse_event(transcript, m, &mut toast);
+                            if !toast.is_empty() {
+                                live_headline = toast;
                             }
                         }
                         Event::Resize(w, _) => {
@@ -1720,6 +1765,7 @@ fn format_ctx_badge(kernel: &AgentKernel) -> (String, bool) {
 #[allow(clippy::too_many_arguments)]
 fn build_idle_screen<'a>(
     kernel: &'a AgentKernel,
+    transcript: &Transcript,
     input: &'a InputBuffer,
     secret_prompt_provider: Option<&'a str>,
     popup: Option<&'a CompletionPopup>,
@@ -1740,10 +1786,14 @@ fn build_idle_screen<'a>(
     } else {
         String::new()
     };
+    let scroll_part = transcript
+        .scroll_badge()
+        .map(|b| format!(" · {b}"))
+        .unwrap_or_default();
     let (ctx_badge, ctx_warn) = format_ctx_badge(kernel);
     let cost_badge = kernel.cache_meter().format_cost_badge();
     let status_left = format!(
-        "{status_note}{mode_part}{undo_part} · {ctx_badge} · {cost_badge} · {}",
+        "{status_note}{mode_part}{undo_part}{scroll_part} · {ctx_badge} · {cost_badge} · {}",
         kernel.cache_meter().format_badge()
     );
     let status_right = format!(
@@ -2118,8 +2168,43 @@ if ($img -ne $null) {
     Ok(Some((path, bytes.len())))
 }
 
+fn handle_mouse_event(
+    transcript: &mut Transcript,
+    mouse: MouseEvent,
+    status_note: &mut String,
+) -> bool {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            transcript.scroll_up(3);
+            true
+        }
+        MouseEventKind::ScrollDown => {
+            transcript.scroll_down(3);
+            true
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            transcript.start_selection(mouse.column, mouse.row)
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            transcript.update_selection(mouse.column, mouse.row)
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if let Some(text) = transcript.finish_selection() {
+                copy_to_clipboard(&text);
+                *status_note = format!("Copied {} chars to clipboard", text.chars().count());
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 enum IdleAction {
     Continue,
+    ScrollUp(usize),
+    ScrollDown(usize),
     CtrlC,
     EscEmpty,
     CycleThinking,
@@ -2216,6 +2301,8 @@ fn handle_idle_key(
     }
 
     match key.code {
+        KeyCode::PageUp => IdleAction::ScrollUp(10),
+        KeyCode::PageDown => IdleAction::ScrollDown(10),
         KeyCode::Esc if input.is_empty() => IdleAction::EscEmpty,
         KeyCode::BackTab => IdleAction::CycleThinking,
         KeyCode::Enter => {

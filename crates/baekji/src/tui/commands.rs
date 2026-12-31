@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 pub enum SlashOutcome {
     Note(String),
     ToggleTrace,
+    ToggleMouse,
     SetTheme(theme::ThemeMode),
     RewindLastTurn,
     PasteClipboardImage,
@@ -47,14 +48,7 @@ pub fn try_handle_busy_slash_command(
         "/quit" | "/exit" => Some(SlashOutcome::Quit),
         "/clear" => Some(SlashOutcome::ClearScreen),
         "/trace" => Some(SlashOutcome::ToggleTrace),
-        "/mouse" => {
-            let msg = "Native terminal wheel scroll & drag-to-copy are always enabled.";
-            transcript.push_line(Line::from(Span::styled(
-                format!("  ℹ {msg}"),
-                Style::default().fg(Color::DarkGray),
-            )));
-            Some(SlashOutcome::Note(msg.into()))
-        }
+        "/mouse" => Some(SlashOutcome::ToggleMouse),
         "/theme" => {
             if arg.is_empty() {
                 let msg = format!(
@@ -83,10 +77,10 @@ pub fn try_handle_busy_slash_command(
             if last_assistant_text.trim().is_empty() {
                 Some(SlashOutcome::Note("Nothing to copy yet".into()))
             } else {
-                copy_via_osc52(last_assistant_text);
+                copy_to_clipboard(last_assistant_text);
                 transcript.push_line(Line::from(Span::styled(
                     format!(
-                        "  ✓ copied last response ({} chars) to clipboard (OSC 52)",
+                        "  ✓ copied last response ({} chars) to clipboard",
                         last_assistant_text.chars().count()
                     ),
                     Style::default().fg(Color::Green),
@@ -1214,9 +1208,68 @@ fn handle_permissions_command(
     }
 }
 
-fn copy_via_osc52(text: &str) {
+/// Copies UTF-8 text to clipboard immediately via OSC 52 (works in Windows Terminal, VS Code,
+/// Ghostty, Kitty, WezTerm, iTerm2, tmux, and SSH) and mirrors asynchronously into the native OS
+/// clipboard tool (`pbcopy`, `wl-copy`, `xclip`, `xsel`, or WSL2 PowerShell UTF-8 `Set-Clipboard`).
+pub fn copy_to_clipboard(text: &str) {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
     let mut stdout = io::stdout();
     let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
     let _ = stdout.flush();
+
+    let owned = text.to_string();
+    let _ = std::thread::Builder::new()
+        .name("baekji-clip".into())
+        .spawn(move || {
+            let _ = copy_via_native_clipboard(&owned);
+        });
+}
+
+fn copy_via_native_clipboard(text: &str) -> bool {
+    use std::process::Stdio;
+    let try_pipe = |prog: &str, args: &[&str]| -> bool {
+        let Ok(mut child) = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        child.wait().is_ok_and(|s| s.success())
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        if try_pipe("pbcopy", &[]) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WSL_DISTRO_NAME").is_some()
+            && try_pipe(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+                ],
+            )
+        {
+            return true;
+        }
+        if try_pipe("wl-copy", &[])
+            || try_pipe("xclip", &["-selection", "clipboard"])
+            || try_pipe("xsel", &["--clipboard", "--input"])
+        {
+            return true;
+        }
+    }
+    false
 }

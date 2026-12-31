@@ -83,7 +83,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/paste-image",
         "Attach screenshot from clipboard (Alt+V / Ctrl+V)",
     ),
-    ("/mouse", "Native terminal scroll & drag-copy info"),
+    ("/mouse", "Toggle mouse scroll & drag-copy capture"),
     ("/clear", "Clear conversation viewport (Ctrl+L)"),
     ("/help", "Show all commands and shortcuts"),
     ("/quit", "Exit baekji cleanly"),
