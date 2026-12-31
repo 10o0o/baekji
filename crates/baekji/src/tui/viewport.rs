@@ -227,67 +227,108 @@ pub struct ScreenState<'a> {
 }
 
 /// Manages a Codex/Claude-Code-style `Viewport::Inline` terminal with native terminal scrollback.
-/// Committed transcript lines flush via `insert_before` so mouse wheel scrolling, native drag-to-copy,
-/// and terminal search work simultaneously at all times with zero mouse-capture toggle.
+/// Bottom-anchored inline TUI terminal backed by `Viewport::Fixed` at the bottom rows of the
+/// terminal (NO `AlternateScreen`, NO mouse capture).
+/// - The input box, status bar, and interactive cards stay pinned to the bottom of the screen
+///   even when the conversation has only a few lines (just like Claude Code / Codex / OpenCode).
+/// - Committed transcript lines write directly above the bottom pane as native UTF-8 + ANSI text,
+///   flowing naturally into native terminal scrollback so wheel scroll, drag-to-copy, and terminal
+///   search work simultaneously at all times with zero CJK spacing bugs.
 pub struct InlineTerminal {
     term: Terminal<CrosstermBackend<io::Stdout>>,
     current_height: u16,
+    history_rows: u16,
+    last_term_w: u16,
+    last_term_h: u16,
 }
 
 impl InlineTerminal {
     pub fn enter() -> Result<Self> {
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
         let mut stdout = io::stdout();
         crossterm::execute!(stdout, Clear(ClearType::All), MoveTo(0, 0))?;
-        let initial_h = 4u16;
+        let initial_h = 4u16.min(term_h.max(1));
+        let pane_y = term_h.saturating_sub(initial_h);
         let term = Terminal::with_options(
             CrosstermBackend::new(io::stdout()),
             TerminalOptions {
-                viewport: Viewport::Inline(initial_h),
+                viewport: Viewport::Fixed(Rect::new(0, pane_y, term_w, initial_h)),
             },
         )?;
         Ok(Self {
             term,
             current_height: initial_h,
+            history_rows: 0,
+            last_term_w: term_w,
+            last_term_h: term_h,
         })
     }
 
     pub fn size(&self) -> io::Result<ratatui::layout::Size> {
-        self.term.size()
+        let (w, h) = crossterm::terminal::size()?;
+        Ok(ratatui::layout::Size::new(w, h))
     }
 
     pub fn clear_all(&mut self, transcript: &mut Transcript) -> Result<()> {
         transcript.clear();
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
         let mut stdout = io::stdout();
         crossterm::execute!(stdout, Clear(ClearType::All), MoveTo(0, 0))?;
-        self.current_height = 4;
+        self.current_height = 4u16.min(term_h.max(1));
+        self.history_rows = 0;
+        self.last_term_w = term_w;
+        self.last_term_h = term_h;
+        let pane_y = term_h.saturating_sub(self.current_height);
         self.term = Terminal::with_options(
             CrosstermBackend::new(io::stdout()),
             TerminalOptions {
-                viewport: Viewport::Inline(self.current_height),
+                viewport: Viewport::Fixed(Rect::new(0, pane_y, term_w, self.current_height)),
             },
         )?;
         Ok(())
     }
 
     pub fn suspend_for_external_io(&mut self) -> Result<()> {
-        self.term.clear()?;
+        self.clear_bottom_pane(self.last_term_h)?;
+        let resume_y = self.history_rows.min(self.last_term_h.saturating_sub(1));
+        let mut stdout = io::stdout();
+        crossterm::execute!(stdout, MoveTo(0, resume_y))?;
         let _ = self.term.show_cursor();
         Ok(())
     }
 
     pub fn resume_after_external_io(&mut self) -> Result<()> {
-        self.current_height = 4;
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (_, cur_y) = crossterm::cursor::position().unwrap_or((0, self.history_rows));
+        self.current_height = 4u16.min(term_h.max(1));
+        self.last_term_w = term_w;
+        self.last_term_h = term_h;
+        let max_hist = term_h.saturating_sub(self.current_height);
+        if cur_y > max_hist {
+            let extra = (cur_y - max_hist) as usize;
+            let mut stdout = io::stdout();
+            let mut seq = String::new();
+            let _ = write!(seq, "\x1b[{};1H{}", term_h.max(1), "\n".repeat(extra));
+            stdout.write_all(seq.as_bytes())?;
+            stdout.flush()?;
+            self.history_rows = max_hist;
+        } else {
+            self.history_rows = cur_y;
+        }
         self.term = Terminal::with_options(
             CrosstermBackend::new(io::stdout()),
             TerminalOptions {
-                viewport: Viewport::Inline(self.current_height),
+                viewport: Viewport::Fixed(Rect::new(0, max_hist, term_w, self.current_height)),
             },
         )?;
         Ok(())
     }
 
     pub fn finish_cleanly(&mut self) -> Result<()> {
-        let _ = self.term.clear();
+        let _ = self.clear_bottom_pane(self.last_term_h);
+        let exit_y = self.history_rows.min(self.last_term_h.saturating_sub(1));
+        let mut stdout = io::stdout();
+        let _ = crossterm::execute!(stdout, MoveTo(0, exit_y));
         let _ = self.term.show_cursor();
         Ok(())
     }
@@ -299,36 +340,88 @@ impl InlineTerminal {
         res
     }
 
-    /// Flushes committed styled lines directly above the inline viewport as native UTF-8 ANSI
-    /// text (bypassing `ratatui::Terminal::insert_before`'s CJK double-width cell spacing bug
-    /// and avoiding right-padded trailing whitespace on terminal drag-to-copy).
-    fn flush_lines_above(&mut self, lines: &[Line<'static>], next_height: u16) -> Result<()> {
-        self.term.clear()?;
-        let mut out = String::with_capacity(lines.len().saturating_mul(96));
-        for line in lines {
-            format_line_ansi_into(line, " ", &mut out);
-            out.push_str("\r\n");
+    fn clear_bottom_pane(&self, term_h: u16) -> Result<()> {
+        let old_top = self
+            .last_term_h
+            .saturating_sub(self.current_height)
+            .min(term_h.saturating_sub(1));
+        let mut stdout = io::stdout();
+        crossterm::execute!(stdout, MoveTo(0, old_top), Clear(ClearType::FromCursorDown))?;
+        Ok(())
+    }
+
+    /// Flushes newly committed lines above the bottom-anchored pane (and/or resizes/repositions
+    /// the bottom pane) in a single atomic write so history grows naturally from the top while the
+    /// input box & status bar remain pinned to the bottom of the screen at all times.
+    fn sync_history_and_pane(
+        &mut self,
+        lines: &[Line<'static>],
+        term_w: u16,
+        term_h: u16,
+        desired_h: u16,
+    ) -> Result<()> {
+        let pane_changed = desired_h != self.current_height
+            || term_w != self.last_term_w
+            || term_h != self.last_term_h;
+        if lines.is_empty() && !pane_changed {
+            return Ok(());
         }
+
+        let old_top = self
+            .last_term_h
+            .saturating_sub(self.current_height)
+            .min(term_h.saturating_sub(1));
+        let new_max_hist = term_h.saturating_sub(desired_h);
+        let start_row = self.history_rows.min(term_h.saturating_sub(1));
+
+        let mut out = String::with_capacity(lines.len().saturating_mul(96) + 64);
+        // 1. Erase previous bottom pane completely so history writes cleanly over blank cells.
+        let _ = write!(out, "\x1b[{};1H\x1b[J", old_top + 1);
+
+        let (next_history_rows, extra_scroll) =
+            compute_bottom_scroll_plan(start_row, lines.len(), term_h, desired_h);
+
+        if !lines.is_empty() {
+            // 2. Write committed ANSI lines starting right after previous history row.
+            let _ = write!(out, "\x1b[{};1H", start_row + 1);
+            for line in lines {
+                format_line_ansi_into(line, " ", &mut out);
+                out.push_str("\r\n");
+            }
+        }
+
+        if extra_scroll > 0 {
+            // 3. Scroll up naturally at the bottom row so overflow pushes into native scrollback
+            //    and leaves `desired_h` clean rows for the bottom-pinned pane.
+            let _ = write!(out, "\x1b[{};1H", term_h.max(1));
+            for _ in 0..extra_scroll {
+                out.push('\n');
+            }
+        }
+
         let mut stdout = io::stdout();
         stdout.write_all(out.as_bytes())?;
         stdout.flush()?;
+
+        self.history_rows = next_history_rows;
+        self.current_height = desired_h;
+        self.last_term_w = term_w;
+        self.last_term_h = term_h;
         self.term = Terminal::with_options(
             CrosstermBackend::new(io::stdout()),
             TerminalOptions {
-                viewport: Viewport::Inline(next_height),
+                viewport: Viewport::Fixed(Rect::new(0, new_max_hist, term_w, desired_h)),
             },
         )?;
-        self.current_height = next_height;
         Ok(())
     }
 
     fn draw_inner(&mut self, transcript: &mut Transcript, state: &ScreenState<'_>) -> Result<()> {
-        let size = self.term.size()?;
+        let size = self.size()?;
         let term_w = size.width;
         let term_h = size.height;
 
-        // 1. Compute exact needed height for the live bottom inline region first so a pending
-        //    history flush and a viewport resize share a single atomic clear + re-anchor.
+        // 1. Compute exact needed height for the bottom-anchored live region.
         let padded_width = term_w.saturating_sub(2).max(10);
         let input_text_width = padded_width.saturating_sub(4).max(4);
         let (_, _, visual_input_rows) = state.input.visual_cursor_and_rows(input_text_width);
@@ -392,25 +485,17 @@ impl InlineTerminal {
         .min(term_h.saturating_sub(1).max(4))
         .max(4);
 
-        // 2. Flush newly committed lines into native scrollback (or resize viewport if changed).
+        // 2. Flush newly committed lines into native scrollback & keep pane pinned to bottom.
         let pending = transcript.take_pending_flush();
+        let mut wrapped: Vec<Line<'static>> = Vec::new();
         if !pending.is_empty() && term_w >= 8 {
             let content_w = term_w.saturating_sub(2).max(4) as usize;
-            let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(pending.len());
+            wrapped.reserve(pending.len());
             for line in &pending {
                 wrap_styled_line(line, content_w, &mut wrapped);
             }
-            self.flush_lines_above(&wrapped, desired_h)?;
-        } else if desired_h != self.current_height {
-            self.term.clear()?;
-            self.term = Terminal::with_options(
-                CrosstermBackend::new(io::stdout()),
-                TerminalOptions {
-                    viewport: Viewport::Inline(desired_h),
-                },
-            )?;
-            self.current_height = desired_h;
         }
+        self.sync_history_and_pane(&wrapped, term_w, term_h, desired_h)?;
 
         // 3. Render only the compact live bottom area inside `Viewport::Inline`.
         self.term.draw(|frame| {
@@ -1270,6 +1355,23 @@ fn pad_or_truncate(s: &str, width: usize) -> String {
     }
 }
 
+/// Computes `(next_history_rows, extra_bottom_scroll_lines)` after writing `new_lines` starting at
+/// `start_row` on a terminal of height `term_h` whose bottom `desired_h` rows are reserved for the
+/// bottom-anchored input/status pane.
+fn compute_bottom_scroll_plan(
+    start_row: u16,
+    new_lines: usize,
+    term_h: u16,
+    desired_h: u16,
+) -> (u16, usize) {
+    let max_hist = term_h.saturating_sub(desired_h) as usize;
+    let end_row = (start_row as usize).saturating_add(new_lines);
+    let actual_cursor_row = end_row.min(term_h.saturating_sub(1) as usize);
+    let extra_scroll = actual_cursor_row.saturating_sub(max_hist);
+    let next_history_rows = end_row.min(max_hist) as u16;
+    (next_history_rows, extra_scroll)
+}
+
 /// Serializes a `ratatui::text::Line` into exact UTF-8 + ANSI SGR escape sequences without
 /// converting through `Buffer` cells (preserving CJK double-width glyphs and avoiding right-pad).
 fn format_line_ansi_into(line: &Line<'_>, left_pad: &str, out: &mut String) {
@@ -1382,5 +1484,21 @@ mod tests {
         assert!(!out.contains("이 미 지"));
         assert!(out.contains("\x1b[1;38;2;120;175;255m"));
         assert!(out.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn bottom_scroll_plan_pins_pane_and_scrolls_overflow_exactly() {
+        // term_h = 10, desired_h = 4 -> history area is rows 0..6 (max_hist = 6)
+        assert_eq!(compute_bottom_scroll_plan(0, 3, 10, 4), (3, 0));
+        assert_eq!(compute_bottom_scroll_plan(3, 3, 10, 4), (6, 0));
+        // Overflow by 2 rows (6 + 2 = 8 -> scroll 2 so last line lands on row 5)
+        assert_eq!(compute_bottom_scroll_plan(6, 2, 10, 4), (6, 2));
+        // Reaching or exceeding terminal bottom (last `\r\n` already scrolled 1 -> need desired_h - 1 = 3)
+        assert_eq!(compute_bottom_scroll_plan(6, 4, 10, 4), (6, 3));
+        assert_eq!(compute_bottom_scroll_plan(6, 15, 10, 4), (6, 3));
+        // Pane grows (4 -> 7, max_hist = 3) with 0 new lines while history was at 6 -> scroll 3
+        assert_eq!(compute_bottom_scroll_plan(6, 0, 10, 7), (3, 3));
+        // Pane shrinks (7 -> 4, max_hist = 6) with 0 new lines while history was at 3 -> stay at 3, 0 scroll
+        assert_eq!(compute_bottom_scroll_plan(3, 0, 10, 4), (3, 0));
     }
 }
