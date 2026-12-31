@@ -6,7 +6,7 @@ use baekji_protocol::{
     ApprovalMode, EvalStreamEvent, HarnessConfig, HooksConfig, JsonStreamEvent, ProfilesConfig,
     StreamDelta, TransportMode, UserPreferences,
 };
-use baekji_providers::{AuthStore, OpenAiPkceClient, SubscriptionRouter};
+use baekji_providers::{AuthStore, OpenAiPkceClient, ProviderRegistry, SubscriptionRouter};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -265,11 +265,12 @@ async fn main() -> Result<()> {
         };
     }
 
+    let registry = ProviderRegistry::from_config(&harness_cfg);
     let persisted_model_override =
         if cli.prompt.is_none() && cli.model.is_none() && cli.profile.is_none() && !cli.frontier {
             prefs.last_model.as_deref().and_then(|spec| {
                 let parsed = baekji_protocol::ModelRef::parse(spec).ok()?;
-                if auth_store.is_connected(&parsed.provider) {
+                if registry.is_connected(&auth_store, &parsed.provider) {
                     Some(match prefs.last_thinking {
                         Some(th) if !spec.contains('#') => format!("{spec}#{}", th.as_str()),
                         _ => spec.to_string(),
@@ -352,7 +353,11 @@ async fn main() -> Result<()> {
     kernel.set_max_steps(cli.max_steps);
     let include_local = kernel.route().profile_name.starts_with("local")
         || kernel.active_model().provider.starts_with("local");
-    let local_catalog = tui::ModelCatalog::load_local(&kernel.config().catalog, include_local);
+    let local_catalog = tui::ModelCatalog::load_local(
+        &kernel.config().catalog,
+        kernel.provider_registry(),
+        include_local,
+    );
     if let Some(ctx) = local_catalog.context_window_for(
         &kernel.active_model().provider,
         &kernel.active_model().model_id,
@@ -528,23 +533,28 @@ fn run_doctor(h: &HarnessConfig, p: &ProfilesConfig, store: &AuthStore) -> Resul
     );
     println!("[INFO] auth store             {}", store.path().display());
 
-    let providers = [
-        ("openai-codex", "ChatGPT Plus/Pro OAuth"),
-        ("openai", "OPENAI_API_KEY"),
-        ("anthropic", "ANTHROPIC_API_KEY"),
-        ("openrouter", "OPENROUTER_API_KEY"),
-        ("opencode-go", "OPENCODE_API_KEY"),
-        ("vercel", "AI_GATEWAY_API_KEY"),
-    ];
+    let registry = ProviderRegistry::from_config(h);
     let mut connected_count = 0usize;
-    for (id, hint) in providers {
-        let ok = store.is_connected(id);
+    for entry in registry.all() {
+        if entry.is_local_default() {
+            continue;
+        }
+        let ok = registry.is_connected(store, &entry.id);
         if ok {
             connected_count += 1;
         }
+        let tag = if entry.is_overridden {
+            " [overridden]"
+        } else if !entry.is_builtin {
+            " [custom]"
+        } else {
+            ""
+        };
         println!(
-            "[{}] provider:{id:<13} connected={ok:<5} ({hint})",
-            if ok { "PASS" } else { "INFO" }
+            "[{}] provider:{:<13} connected={ok:<5} ({}){tag}",
+            if ok { "PASS" } else { "INFO" },
+            entry.id,
+            entry.auth_hint,
         );
     }
     if connected_count == 0 {

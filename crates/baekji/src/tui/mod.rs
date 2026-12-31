@@ -145,13 +145,15 @@ async fn tui_loop(
     let include_local = kernel.route().profile_name.starts_with("local")
         || kernel.active_model().provider.starts_with("local");
     let catalog_cfg = kernel.config().catalog.clone();
-    let mut catalog = ModelCatalog::load_local(&catalog_cfg, include_local);
+    let registry = kernel.provider_registry().clone();
+    let mut catalog = ModelCatalog::load_local(&catalog_cfg, &registry, include_local);
     sync_kernel_with_catalog(kernel, &catalog);
 
     let (cat_tx, mut cat_rx) = mpsc::unbounded_channel::<(ModelCatalog, usize, bool)>();
     if catalog.is_stale(catalog_cfg.auto_refresh_hours) {
         spawn_catalog_refresh(
             catalog_cfg.clone(),
+            registry.clone(),
             auth_store.clone(),
             include_local,
             false,
@@ -477,6 +479,7 @@ async fn tui_loop(
                                         status_note = format!("Connected {prov}");
                                         spawn_catalog_refresh(
                                             catalog_cfg.clone(),
+                                            registry.clone(),
                                             auth_store.clone(),
                                             include_local,
                                             false,
@@ -837,16 +840,19 @@ fn spawn_file_scan(cwd: std::path::PathBuf, tx: mpsc::UnboundedSender<FileIndex>
 
 fn spawn_catalog_refresh(
     cfg: baekji_protocol::CatalogConfig,
+    registry: baekji_providers::ProviderRegistry,
     auth: AuthStore,
     include_local: bool,
     manual: bool,
     tx: mpsc::UnboundedSender<(ModelCatalog, usize, bool)>,
 ) {
     tokio::spawn(async move {
-        if let Ok((cat, count)) = ModelCatalog::refresh_remote(&cfg, &auth, include_local).await {
+        if let Ok((cat, count)) =
+            ModelCatalog::refresh_remote(&cfg, &registry, &auth, include_local).await
+        {
             let _ = tx.send((cat, count, manual));
         } else if manual {
-            let fallback = ModelCatalog::load_local(&cfg, include_local);
+            let fallback = ModelCatalog::load_local(&cfg, &registry, include_local);
             let _ = tx.send((fallback, 0, true));
         }
     });
@@ -977,6 +983,7 @@ async fn process_submitted_input(
                 transcript.scroll_to_bottom();
                 spawn_catalog_refresh(
                     catalog_cfg.clone(),
+                    kernel.provider_registry().clone(),
                     auth_store.clone(),
                     include_local,
                     true,
@@ -1629,7 +1636,8 @@ fn push_welcome_card(
     repo_loc: &str,
 ) {
     let m = kernel.active_model();
-    let connected = kernel.is_provider_configured() && auth.is_connected(&m.provider);
+    let connected =
+        kernel.is_provider_configured() && catalog.is_provider_connected(auth, &m.provider);
     let levels = catalog.supported_thinking_levels(&m.provider, &m.model_id);
     let thinking_desc = if levels.is_empty() {
         "n/a (not supported by this model)".to_string()

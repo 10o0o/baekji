@@ -5,7 +5,7 @@ use crate::responses_wire::{
 };
 use crate::traits::{NativeProvider, ProviderError, TurnRequest};
 use async_trait::async_trait;
-use baekji_protocol::{AssistantTurn, StreamDelta, ThinkingLevel, TransportMode};
+use baekji_protocol::{AssistantTurn, AuthHeader, StreamDelta, ThinkingLevel, TransportMode};
 use eventsource_stream::Eventsource;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ pub enum ResponsesAuth {
     ApiKey {
         api_key: String,
         extra_headers: Vec<(String, String)>,
+        auth_header: AuthHeader,
     },
     CodexOAuth(Arc<OpenAiPkceClient>),
 }
@@ -67,11 +68,19 @@ impl OpenAiResponsesProvider {
             auth: ResponsesAuth::ApiKey {
                 api_key: api_key.into(),
                 extra_headers,
+                auth_header: AuthHeader::Auto,
             },
             http: reqwest::Client::new(),
             ws_state: Mutex::new(None),
             is_codex_backend: false,
         }
+    }
+
+    pub fn with_auth_header(mut self, header: AuthHeader) -> Self {
+        if let ResponsesAuth::ApiKey { auth_header, .. } = &mut self.auth {
+            *auth_header = header;
+        }
+        self
     }
 
     fn resolve_http_url(&self) -> String {
@@ -175,12 +184,42 @@ impl OpenAiResponsesProvider {
                 .into_client_request()
                 .map_err(|e| ProviderError::Transport(e.to_string()))?;
             let headers = ws_req.headers_mut();
-            headers.insert(
-                "Authorization",
-                format!("Bearer {token}")
-                    .parse()
-                    .map_err(|e| ProviderError::Protocol(format!("{e}")))?,
-            );
+            let auth_header = match &self.auth {
+                ResponsesAuth::ApiKey { auth_header, .. } => *auth_header,
+                ResponsesAuth::CodexOAuth(_) => AuthHeader::Bearer,
+            };
+            if !token.is_empty() {
+                match auth_header {
+                    AuthHeader::Auto | AuthHeader::Bearer => {
+                        headers.insert(
+                            "Authorization",
+                            format!("Bearer {token}")
+                                .parse()
+                                .map_err(|e| ProviderError::Protocol(format!("{e}")))?,
+                        );
+                    }
+                    AuthHeader::XApiKey => {
+                        headers.insert(
+                            "x-api-key",
+                            token
+                                .parse()
+                                .map_err(|e| ProviderError::Protocol(format!("{e}")))?,
+                        );
+                    }
+                }
+            }
+            if let ResponsesAuth::ApiKey { extra_headers, .. } = &self.auth {
+                for (k, v) in extra_headers {
+                    if let (Ok(name), Ok(val)) = (
+                        tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(
+                            k.as_bytes(),
+                        ),
+                        v.parse(),
+                    ) {
+                        headers.insert(name, val);
+                    }
+                }
+            }
             headers.insert(
                 "OpenAI-Beta",
                 OPENAI_BETA_WS
@@ -298,11 +337,20 @@ impl OpenAiResponsesProvider {
         let mut rb = self
             .http
             .post(self.resolve_http_url())
-            .bearer_auth(token)
             .header("accept", "text/event-stream")
             .header("content-type", "application/json")
             .header("session-id", &req.session_id)
             .header("x-client-request-id", &req.session_id);
+        let auth_header = match &self.auth {
+            ResponsesAuth::ApiKey { auth_header, .. } => *auth_header,
+            ResponsesAuth::CodexOAuth(_) => AuthHeader::Bearer,
+        };
+        if !token.is_empty() {
+            rb = match auth_header {
+                AuthHeader::Auto | AuthHeader::Bearer => rb.bearer_auth(token),
+                AuthHeader::XApiKey => rb.header("x-api-key", token),
+            };
+        }
 
         if self.is_codex_backend {
             rb = rb.header("OpenAI-Beta", "responses=experimental");

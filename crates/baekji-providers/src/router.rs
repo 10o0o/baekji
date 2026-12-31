@@ -3,10 +3,13 @@ use crate::auth::{AuthStore, OpenAiPkceClient};
 use crate::evaluator::NativeProviderEvaluator;
 use crate::openai_completions::OpenAiCompletionsProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
+use crate::registry::{ProviderKind, ProviderRegistry};
 use crate::traits::{DelegatedEvaluator, NativeProvider, ProviderError, TurnRequest};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use baekji_protocol::{AssistantTurn, HarnessConfig, ModelRef, ProfilesConfig, StreamDelta};
+use baekji_protocol::{
+    AssistantTurn, AuthScheme, HarnessConfig, ModelRef, ProfilesConfig, StreamDelta, WireProtocol,
+};
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -63,6 +66,7 @@ pub struct SubscriptionRouter {
     harness_cfg: HarnessConfig,
     profiles_cfg: ProfilesConfig,
     auth_store: AuthStore,
+    registry: ProviderRegistry,
 }
 
 impl SubscriptionRouter {
@@ -71,11 +75,21 @@ impl SubscriptionRouter {
         profiles_cfg: ProfilesConfig,
         auth_store: AuthStore,
     ) -> Self {
+        let registry = ProviderRegistry::from_config(&harness_cfg);
         Self {
             harness_cfg,
             profiles_cfg,
             auth_store,
+            registry,
         }
+    }
+
+    pub fn registry(&self) -> &ProviderRegistry {
+        &self.registry
+    }
+
+    pub fn is_provider_connected(&self, provider: &str) -> bool {
+        self.registry.is_connected(&self.auth_store, provider)
     }
 
     pub fn profiles_config(&self) -> &ProfilesConfig {
@@ -122,10 +136,18 @@ impl SubscriptionRouter {
     }
 
     /// Builds the appropriate native wire provider (`OpenAiResponses`, `OpenAiCompletions`, or `AnthropicMessages`)
-    /// for a resolved `ModelRef`.
+    /// for a resolved `ModelRef` using `ProviderRegistry`.
     pub fn build_native_provider(&self, model: &ModelRef) -> Result<Arc<dyn NativeProvider>> {
-        match model.provider.as_str() {
-            "openai-codex" => {
+        let Some(entry) = self.registry.get(&model.provider) else {
+            bail!(
+                "unsupported native provider '{}' (configured: {})",
+                model.provider,
+                self.registry.supported_ids_display()
+            );
+        };
+
+        match &entry.kind {
+            ProviderKind::OpenAiCodexOAuth => {
                 let pkce = Arc::new(OpenAiPkceClient::new(
                     self.harness_cfg.oauth.clone(),
                     self.auth_store.clone(),
@@ -135,10 +157,10 @@ impl SubscriptionRouter {
                     pkce,
                 )))
             }
-            "openai" => {
+            ProviderKind::OpenAiDefault => {
                 if let Some(key) = self
                     .auth_store
-                    .resolve_api_key("openai", &["OPENAI_API_KEY"])
+                    .resolve_api_key_owned(&entry.id, &entry.api_key_envs)
                 {
                     Ok(Arc::new(OpenAiResponsesProvider::api_key(
                         "openai",
@@ -158,10 +180,10 @@ impl SubscriptionRouter {
                     )))
                 }
             }
-            "opencode-go" => {
+            ProviderKind::OpenCodeGoMultiWire => {
                 let key = self
                     .auth_store
-                    .resolve_api_key("opencode-go", &["OPENCODE_API_KEY"])
+                    .resolve_api_key_owned(&entry.id, &entry.api_key_envs)
                     .context(
                         "OPENCODE_API_KEY not found. Export OPENCODE_API_KEY in your shell or save it via auth.json.",
                     )?;
@@ -198,59 +220,51 @@ impl SubscriptionRouter {
                     )))
                 }
             }
-            "vercel" | "vercel-ai-gateway" => {
-                let key = self
-                    .auth_store
-                    .resolve_api_key("vercel", &["AI_GATEWAY_API_KEY"])
-                    .context(
-                        "AI_GATEWAY_API_KEY not found. Export AI_GATEWAY_API_KEY in your shell.",
-                    )?;
-                Ok(Arc::new(AnthropicMessagesProvider::new(
-                    "vercel",
-                    "https://ai-gateway.vercel.sh",
-                    key,
-                    false,
-                )))
+            ProviderKind::Standard(spec) => {
+                let base_url = entry
+                    .resolved_base_url()
+                    .unwrap_or_else(|| spec.base_url.clone());
+                let key = match spec.auth {
+                    AuthScheme::None => self
+                        .auth_store
+                        .resolve_api_key_owned(&entry.id, &entry.api_key_envs)
+                        .unwrap_or_default(),
+                    AuthScheme::ApiKey => self
+                        .auth_store
+                        .resolve_api_key_owned(&entry.id, &entry.api_key_envs)
+                        .with_context(|| {
+                            if let Some(env_name) = &spec.api_key_env {
+                                format!(
+                                    "{env_name} not found for provider '{}'. Run `/connect {}` or export {env_name}.",
+                                    entry.id, entry.id
+                                )
+                            } else {
+                                format!(
+                                    "API key not found for provider '{}'. Run `/connect {}` to store it in auth.json.",
+                                    entry.id, entry.id
+                                )
+                            }
+                        })?,
+                };
+                let extra_headers = entry.extra_headers_vec();
+                match spec.wire {
+                    WireProtocol::OpenaiCompletions => Ok(Arc::new(
+                        OpenAiCompletionsProvider::new(&entry.id, base_url, key, false)
+                            .with_extra_headers(extra_headers)
+                            .with_auth_header(spec.auth_header)
+                            .with_reasoning_style(spec.reasoning_style),
+                    )),
+                    WireProtocol::OpenaiResponses => Ok(Arc::new(
+                        OpenAiResponsesProvider::api_key(&entry.id, base_url, key, extra_headers)
+                            .with_auth_header(spec.auth_header),
+                    )),
+                    WireProtocol::AnthropicMessages => Ok(Arc::new(
+                        AnthropicMessagesProvider::new(&entry.id, base_url, key, false)
+                            .with_extra_headers(extra_headers)
+                            .with_auth_header(spec.auth_header),
+                    )),
+                }
             }
-            "openrouter" => {
-                let key = self
-                    .auth_store
-                    .resolve_api_key("openrouter", &["OPENROUTER_API_KEY"])
-                    .context(
-                        "OPENROUTER_API_KEY not found. Run `/connect openrouter` or export OPENROUTER_API_KEY.",
-                    )?;
-                Ok(Arc::new(OpenAiCompletionsProvider::new(
-                    "openrouter",
-                    "https://openrouter.ai/api/v1",
-                    key,
-                    false,
-                )))
-            }
-            "anthropic" => {
-                let key = self
-                    .auth_store
-                    .resolve_api_key("anthropic", &["ANTHROPIC_API_KEY"])
-                    .context(
-                        "ANTHROPIC_API_KEY not found. Run `/connect anthropic` or export ANTHROPIC_API_KEY.",
-                    )?;
-                Ok(Arc::new(AnthropicMessagesProvider::new(
-                    "anthropic",
-                    "https://api.anthropic.com",
-                    key,
-                    false,
-                )))
-            }
-            "local" => {
-                let base_url = std::env::var("BAEKJI_LOCAL_BASE_URL")
-                    .or_else(|_| std::env::var("LOCAL_LLM_BASE_URL"))
-                    .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".to_string());
-                Ok(Arc::new(OpenAiCompletionsProvider::new(
-                    "local", base_url, "local", false,
-                )))
-            }
-            other => bail!(
-                "unsupported native provider '{other}' (supported: openai-codex, openai, opencode-go, vercel, openrouter, anthropic, local)"
-            ),
         }
     }
 
@@ -258,7 +272,10 @@ impl SubscriptionRouter {
         &self,
         model: &ModelRef,
     ) -> (Arc<dyn NativeProvider>, bool) {
-        if !self.auth_store.is_connected(&model.provider) {
+        if !self
+            .registry
+            .is_connected(&self.auth_store, &model.provider)
+        {
             return (Arc::new(UnconfiguredProvider::new(&model.provider)), false);
         }
         match self.build_native_provider(model) {
@@ -303,5 +320,88 @@ mod tests {
             .resolve_initial_route(Some("multi"), None, true, now)
             .unwrap();
         assert_eq!(r_frontier.active_model.provider, "openai-codex");
+    }
+
+    #[test]
+    fn builds_custom_providers_across_all_three_wires() {
+        use baekji_protocol::{AuthHeader, ProviderSpec, ReasoningStyle};
+        use std::collections::BTreeMap;
+
+        let mut h = HarnessConfig::default();
+        h.providers.insert(
+            "zai-coding".into(),
+            ProviderSpec {
+                wire: WireProtocol::OpenaiCompletions,
+                base_url: "https://api.z.ai/api/coding/paas/v4".into(),
+                label: None,
+                auth: AuthScheme::ApiKey,
+                auth_header: AuthHeader::Auto,
+                api_key_env: Some("BAEKJI_TEST_ZAI_UNUSED".into()),
+                extra_headers: BTreeMap::new(),
+                models_dev_id: None,
+                models: Vec::new(),
+                reasoning_style: ReasoningStyle::Auto,
+            },
+        );
+        h.providers.insert(
+            "kimi-coding".into(),
+            ProviderSpec {
+                wire: WireProtocol::AnthropicMessages,
+                base_url: "https://api.kimi.com/coding".into(),
+                label: None,
+                auth: AuthScheme::ApiKey,
+                auth_header: AuthHeader::Auto,
+                api_key_env: None,
+                extra_headers: BTreeMap::new(),
+                models_dev_id: None,
+                models: Vec::new(),
+                reasoning_style: ReasoningStyle::Auto,
+            },
+        );
+        h.providers.insert(
+            "custom-resp".into(),
+            ProviderSpec {
+                wire: WireProtocol::OpenaiResponses,
+                base_url: "https://resp.example/v1".into(),
+                label: None,
+                auth: AuthScheme::None,
+                auth_header: AuthHeader::Auto,
+                api_key_env: None,
+                extra_headers: BTreeMap::new(),
+                models_dev_id: None,
+                models: Vec::new(),
+                reasoning_style: ReasoningStyle::Auto,
+            },
+        );
+        h.validate().unwrap();
+        let auth_path = std::env::temp_dir().join(format!(
+            "baekji-router-custom-{}.json",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let auth = AuthStore::new(&auth_path);
+        auth.set_api_key("zai-coding", "zai-test-key").unwrap();
+        auth.set_api_key("kimi-coding", "kimi-test-key").unwrap();
+
+        let router = SubscriptionRouter::new(h, ProfilesConfig::default(), auth);
+        assert!(router.is_provider_connected("zai-coding"));
+        assert!(router.is_provider_connected("kimi-coding"));
+        assert!(router.is_provider_connected("custom-resp"));
+
+        let zai = router
+            .build_native_provider(&ModelRef::parse("zai-coding/glm-5#high").unwrap())
+            .unwrap();
+        assert_eq!(zai.provider_id(), "zai-coding");
+
+        let kimi = router
+            .build_native_provider(&ModelRef::parse("kimi-coding/kimi-for-coding").unwrap())
+            .unwrap();
+        assert_eq!(kimi.provider_id(), "kimi-coding");
+
+        let resp = router
+            .build_native_provider(&ModelRef::parse("custom-resp/gpt-custom").unwrap())
+            .unwrap();
+        assert_eq!(resp.provider_id(), "custom-resp");
+
+        let _ = std::fs::remove_file(&auth_path);
     }
 }

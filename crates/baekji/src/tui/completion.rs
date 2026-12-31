@@ -1,4 +1,4 @@
-use crate::tui::catalog::{ModelCatalog, connectable_providers};
+use crate::tui::catalog::ModelCatalog;
 use crate::tui::input::InputBuffer;
 use crate::tui::sessions::{SessionSummary, discover_recent_sessions, sessions_root_dir};
 use baekji_core::AgentKernel;
@@ -362,13 +362,14 @@ pub fn compute_completion_with_state(
     if let Some(rest) = before_cursor.strip_prefix("/connect ") {
         let q = rest.trim().to_ascii_lowercase();
         let replace_start = "/connect ".chars().count();
-        let items: Vec<CompletionItem> = connectable_providers()
+        let items: Vec<CompletionItem> = catalog
+            .connectable_providers()
             .into_iter()
             .filter(|p| {
                 q.is_empty() || p.id.contains(&q) || p.label.to_ascii_lowercase().contains(&q)
             })
             .map(|p| {
-                let connected = auth.is_connected(&p.id);
+                let connected = catalog.is_provider_connected(auth, &p.id);
                 let status = if connected {
                     "● connected"
                 } else {
@@ -399,9 +400,12 @@ pub fn compute_completion_with_state(
     if let Some(rest) = before_cursor.strip_prefix("/disconnect ") {
         let q = rest.trim().to_ascii_lowercase();
         let replace_start = "/disconnect ".chars().count();
-        let items: Vec<CompletionItem> = connectable_providers()
+        let items: Vec<CompletionItem> = catalog
+            .connectable_providers()
             .into_iter()
-            .filter(|p| auth.is_connected(&p.id) && (q.is_empty() || p.id.contains(&q)))
+            .filter(|p| {
+                catalog.is_provider_connected(auth, &p.id) && (q.is_empty() || p.id.contains(&q))
+            })
             .map(|p| CompletionItem {
                 label: p.id.clone(),
                 description: format!("Remove saved credentials for {}", p.label),
@@ -910,7 +914,11 @@ mod tests {
     fn focuses_current_thinking_and_active_model_automatically() {
         let tmp = tempfile::tempdir().unwrap();
         let auth = AuthStore::new(tmp.path().join("auth.json"));
-        let cat = ModelCatalog::load_local(&CatalogConfig::default(), false);
+        let cat = ModelCatalog::load_local(
+            &CatalogConfig::default(),
+            &baekji_providers::ProviderRegistry::default(),
+            false,
+        );
         let skills = vec![(
             "diagnosing-bugs".to_string(),
             "4-step debugging".to_string(),
@@ -995,5 +1003,73 @@ mod tests {
         .unwrap();
         assert_eq!(pop.selected_item().unwrap().label, "auto-edit");
         assert!(pop.selected_item().unwrap().is_active);
+    }
+
+    #[test]
+    fn custom_provider_appears_in_connect_and_disconnect_completions() {
+        use baekji_protocol::{
+            AuthHeader, AuthScheme, HarnessConfig, ProviderSpec, ReasoningStyle, WireProtocol,
+        };
+        use std::collections::BTreeMap;
+
+        let mut h = HarnessConfig::default();
+        h.providers.insert(
+            "zai-coding".into(),
+            ProviderSpec {
+                wire: WireProtocol::OpenaiCompletions,
+                base_url: "https://api.z.ai/api/coding/paas/v4".into(),
+                label: Some("Z.ai GLM Coding Plan".into()),
+                auth: AuthScheme::ApiKey,
+                auth_header: AuthHeader::Auto,
+                api_key_env: Some("ZAI_API_KEY".into()),
+                extra_headers: BTreeMap::new(),
+                models_dev_id: Some("zai".into()),
+                models: Vec::new(),
+                reasoning_style: ReasoningStyle::Standard,
+            },
+        );
+        let reg = baekji_providers::ProviderRegistry::from_config(&h);
+        let cat = ModelCatalog::load_local(&h.catalog, &reg, false);
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = AuthStore::new(tmp.path().join("auth.json"));
+        let files = FileIndex::from_vec(vec![]);
+
+        let mut buf = InputBuffer::default();
+        buf.insert_str("/connect zai");
+        let pop = compute_completion_with_state(
+            &buf,
+            &cat,
+            &auth,
+            "openai-codex",
+            "gpt-6.2-sol",
+            None,
+            &[],
+            ApprovalMode::FullAuto,
+            &[],
+            &files,
+        )
+        .unwrap();
+        assert_eq!(pop.items.len(), 1);
+        assert_eq!(pop.items[0].label, "zai-coding");
+        assert!(!pop.items[0].is_active);
+
+        auth.set_api_key("zai-coding", "test-key").unwrap();
+        buf.clear();
+        buf.insert_str("/disconnect zai");
+        let pop = compute_completion_with_state(
+            &buf,
+            &cat,
+            &auth,
+            "openai-codex",
+            "gpt-6.2-sol",
+            None,
+            &[],
+            ApprovalMode::FullAuto,
+            &[],
+            &files,
+        )
+        .unwrap();
+        assert_eq!(pop.items.len(), 1);
+        assert_eq!(pop.items[0].label, "zai-coding");
     }
 }

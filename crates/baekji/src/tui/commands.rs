@@ -1,4 +1,4 @@
-use crate::tui::catalog::{ModelCatalog, connectable_providers};
+use crate::tui::catalog::ModelCatalog;
 use crate::tui::input::InputBuffer;
 use crate::tui::render::format_git_diff_lines;
 use crate::tui::sessions::{discover_recent_sessions, render_restored_messages, sessions_root_dir};
@@ -134,8 +134,8 @@ pub async fn handle_slash_command(
                             .add_modifier(Modifier::BOLD),
                     )),
                 ];
-                for p in connectable_providers() {
-                    let badge = if auth_store.is_connected(&p.id) {
+                for p in catalog.connectable_providers() {
+                    let badge = if catalog.is_provider_connected(auth_store, &p.id) {
                         "● connected"
                     } else {
                         "○ not connected"
@@ -158,20 +158,38 @@ pub async fn handle_slash_command(
                     "openai-codex" | "codex" | "chatgpt" => Ok(SlashOutcome::ConnectOAuth {
                         device_code: mode == "device" || mode == "device-code",
                     }),
-                    "openai" | "opencode-go" | "vercel" | "openrouter" | "anthropic" => {
-                        Ok(SlashOutcome::PromptApiKey { provider: prov })
-                    }
-                    other => {
-                        let msg = format!(
-                            "Unknown provider '{other}' (use openai-codex, openai, opencode-go, vercel, openrouter, anthropic)"
-                        );
-                        transcript.push_line(Line::from(Span::styled(
-                            format!("  ✗ {msg}"),
-                            Style::default().fg(Color::Red),
-                        )));
-                        transcript.scroll_to_bottom();
-                        Ok(SlashOutcome::Note(msg))
-                    }
+                    other => match catalog.registry().get(other) {
+                        Some(entry) if entry.is_connectable() => Ok(SlashOutcome::PromptApiKey {
+                            provider: entry.id.clone(),
+                        }),
+                        Some(entry) => {
+                            let msg = format!(
+                                "Provider '{}' does not require credentials ({})",
+                                entry.id, entry.auth_hint
+                            );
+                            transcript.push_line(Line::from(Span::styled(
+                                format!("  ℹ {msg}"),
+                                Style::default().fg(Color::Yellow),
+                            )));
+                            transcript.scroll_to_bottom();
+                            Ok(SlashOutcome::Note(msg))
+                        }
+                        None => {
+                            let allowed = catalog
+                                .connectable_providers()
+                                .into_iter()
+                                .map(|p| p.id)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let msg = format!("Unknown provider '{other}' (use {allowed})");
+                            transcript.push_line(Line::from(Span::styled(
+                                format!("  ✗ {msg}"),
+                                Style::default().fg(Color::Red),
+                            )));
+                            transcript.scroll_to_bottom();
+                            Ok(SlashOutcome::Note(msg))
+                        }
+                    },
                 }
             }
         }

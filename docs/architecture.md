@@ -24,8 +24,8 @@ flowchart TD
 
 | Crate | Key Modules | Responsibility |
 | :--- | :--- | :--- |
-| `baekji-protocol` | `messages`, `config`, `events`, `session`, `usage` | Provider-neutral turn protocol, YAML config schemas, token/cost ledger, branching `.jsonl` session store |
-| `baekji-providers` | `openai_responses`, `responses_wire`, `openai_completions`, `anthropic_messages`, `auth`, `router`, `evaluator` | Direct wire clients (WebSocket/SSE), sanctioned PKCE OAuth (`0600`), multi-provider routing, HTTP 429 exponential backoff and fallback |
+| `baekji-protocol` | `messages`, `config`, `providers`, `events`, `session`, `usage` | Provider-neutral turn protocol, YAML config & custom provider schemas, token/cost ledger, branching `.jsonl` session store |
+| `baekji-providers` | `registry`, `openai_responses`, `responses_wire`, `openai_completions`, `anthropic_messages`, `auth`, `router`, `evaluator` | Single-source `ProviderRegistry` (built-ins + YAML overrides/customs), direct wire clients (WebSocket/SSE), sanctioned PKCE OAuth (`0600`), multi-provider routing, HTTP 429 exponential backoff and fallback |
 | `baekji-tools` | `read`, `grep`, `bash`, `apply_patch`, `sandbox`, `guard`, `slicer`, `fatal_lint`, `repo_map` | Four core tools, child-process OS sandboxing, secret-path guards, pass-quiet output slicing, and syntax validation |
 | `baekji-core` | `agent`, `tool_exec`, `approval`, `async_bash`, `compaction`, `checkpoint`, `hooks`, `prompt`, `question`, `skills` | ReAct agent kernel, 15s zero-poll async bash detach, approval gate, `/undo` checkpoints, zero-token shell hooks, dynamic context compaction |
 | `baekji` | `main`, `tui/{mod,viewport,render,input,commands,completion,catalog,permissions_ui,question_ui,sessions}` | Thin CLI entrypoint and `ratatui` AlternateScreen TUI |
@@ -48,7 +48,8 @@ Interactive TUI mode adds TUI-only structured `ask_user` prompts (`question.rs` 
 - **OpenAI Responses** (`openai-codex`, `openai`): WebSocket-first with automatic SSE fallback and Lark grammar constrained decoding for `apply_patch`.
 - **OpenAI Chat Completions** (`opencode-go`, `openrouter`, `local`): Preserves `reasoning_content` across tool turns and maps DeepSeek `reasoning_effort` levels cleanly.
 - **Anthropic Messages** (`anthropic`, `vercel`): Prompt-cache breakpoints on system and tool blocks.
-- **Auth boundary:** Only standard API keys and official OpenAI PKCE OAuth (`~/.config/baekji/auth.json`, `0600`) are used. `baekji` never reads credentials from third-party tools (`~/.codex/`, `~/.claude/`, `~/.pi/`).
+- **Data-driven `ProviderRegistry` (`registry.rs`):** Merges the 7 built-in providers with user-declared `providers:` in `harness.yaml` (custom OpenAI/Anthropic-compatible endpoints, coding-plan subscriptions, or built-in overrides except reserved `openai-codex`). Router, auth checks, `/connect`, `/model` (`models.dev` + static `models:` + `/models` probing), and `baekji doctor` all read from this single registry.
+- **Auth boundary:** Only standard API keys and official OpenAI PKCE OAuth (`~/.config/baekji/auth.json`, `0600`) are used. `baekji` never reads credentials from third-party tools (`~/.codex/`, `~/.claude/`, `~/.pi/`). YAML validation blocks raw keys in `api_key_env` and secret headers in `extra_headers`.
 
 ### 3. Defense-in-Depth Execution Safety
 - **Approval modes:** `suggest`, `auto-edit` (default for interactive editing), and `full-auto`, backed by declarative `allow` / `ask` / `deny` prefix rules in `permissions.yaml` (editable live via `/permissions`).

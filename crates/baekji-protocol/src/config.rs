@@ -1,3 +1,4 @@
+use crate::providers::{ProviderSpec, validate_providers};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -391,6 +392,8 @@ pub struct HarnessConfig {
     pub catalog: CatalogConfig,
     #[serde(default)]
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderSpec>,
 }
 
 impl Default for HarnessConfig {
@@ -409,6 +412,7 @@ impl Default for HarnessConfig {
             sandbox: SandboxConfig::default(),
             catalog: CatalogConfig::default(),
             hooks: HooksConfig::default(),
+            providers: BTreeMap::new(),
         }
     }
 }
@@ -440,6 +444,7 @@ impl HarnessConfig {
         if !(0.05..=0.9).contains(&self.output_slicer.head_ratio) {
             bail!("output_slicer.head_ratio must be in 0.05..=0.9");
         }
+        validate_providers(&self.providers)?;
         Ok(())
     }
 }

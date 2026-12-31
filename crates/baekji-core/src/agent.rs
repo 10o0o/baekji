@@ -138,14 +138,14 @@ impl AgentKernel {
         let cwd = cwd.into();
         let _ = apply_landlock_if_enabled(cfg.sandbox.enable_landlock, &cwd);
         let mut active_model = route.active_model.clone();
-        let (provider, configured) = if router.auth_store().is_connected(&active_model.provider)
+        let (provider, configured) = if router.is_provider_connected(&active_model.provider)
             && let Ok(p) = router.build_native_provider(&active_model)
         {
             (p, true)
         } else {
             let mut found = None;
             for cand in &route.fallback_chain {
-                if router.auth_store().is_connected(&cand.provider)
+                if router.is_provider_connected(&cand.provider)
                     && let Ok(p) = router.build_native_provider(cand)
                 {
                     active_model = cand.clone();
@@ -290,6 +290,10 @@ impl AgentKernel {
 
     pub fn config(&self) -> &HarnessConfig {
         &self.cfg
+    }
+
+    pub fn provider_registry(&self) -> &baekji_providers::ProviderRegistry {
+        self.router.registry()
     }
 
     pub fn approval_mode(&self) -> ApprovalMode {

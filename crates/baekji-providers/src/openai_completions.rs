@@ -1,8 +1,8 @@
 use crate::traits::{NativeProvider, ProviderError, TurnRequest};
 use async_trait::async_trait;
 use baekji_protocol::{
-    AssistantTurn, ContentBlock, Message, Role, StopReason, StreamDelta, ThinkingLevel, TokenUsage,
-    ToolDef,
+    AssistantTurn, AuthHeader, ContentBlock, Message, ReasoningStyle, Role, StopReason,
+    StreamDelta, ThinkingLevel, TokenUsage, ToolDef,
 };
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
@@ -18,6 +18,9 @@ pub struct OpenAiCompletionsProvider {
     base_url: String,
     api_key: String,
     send_opencode_session: bool,
+    extra_headers: Vec<(String, String)>,
+    auth_header: AuthHeader,
+    reasoning_style: ReasoningStyle,
     http: reqwest::Client,
 }
 
@@ -33,14 +36,45 @@ impl OpenAiCompletionsProvider {
             base_url: base_url.into(),
             api_key: api_key.into(),
             send_opencode_session,
+            extra_headers: Vec::new(),
+            auth_header: AuthHeader::Auto,
+            reasoning_style: ReasoningStyle::Auto,
             http: reqwest::Client::new(),
         }
     }
 
+    pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    pub fn with_auth_header(mut self, auth_header: AuthHeader) -> Self {
+        self.auth_header = auth_header;
+        self
+    }
+
+    pub fn with_reasoning_style(mut self, reasoning_style: ReasoningStyle) -> Self {
+        self.reasoning_style = reasoning_style;
+        self
+    }
+
+    pub fn resolve_http_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
+        }
+    }
+
     pub fn build_request_body(&self, req: &TurnRequest) -> Value {
-        let is_deepseek = req.model_id.to_ascii_lowercase().contains("deepseek");
+        let use_deepseek = match self.reasoning_style {
+            ReasoningStyle::Auto => req.model_id.to_ascii_lowercase().contains("deepseek"),
+            ReasoningStyle::Deepseek => true,
+            ReasoningStyle::Standard | ReasoningStyle::None => false,
+        };
         let messages =
-            serialize_completions_messages(&req.system_prompt, &req.messages, is_deepseek);
+            serialize_completions_messages(&req.system_prompt, &req.messages, use_deepseek);
         let tools = serialize_completions_tools(&req.tools);
 
         let mut body = json!({
@@ -57,21 +91,43 @@ impl OpenAiCompletionsProvider {
             body["max_tokens"] = json!(max_tok);
         }
         if let Some(thinking) = req.thinking {
-            if is_deepseek {
-                let enabled = !matches!(thinking, ThinkingLevel::Off);
-                body["thinking"] = json!({ "type": if enabled { "enabled" } else { "disabled" } });
-                if enabled {
-                    let effort = match thinking {
-                        ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-                        ThinkingLevel::Medium => "medium",
-                        ThinkingLevel::High => "high",
-                        ThinkingLevel::Xhigh | ThinkingLevel::Max => "max",
-                        ThinkingLevel::Off => unreachable!(),
-                    };
-                    body["reasoning_effort"] = json!(effort);
+            match self.reasoning_style {
+                ReasoningStyle::None => {}
+                ReasoningStyle::Deepseek => {
+                    let enabled = !matches!(thinking, ThinkingLevel::Off);
+                    body["thinking"] =
+                        json!({ "type": if enabled { "enabled" } else { "disabled" } });
+                    if enabled {
+                        let effort = match thinking {
+                            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                            ThinkingLevel::Medium => "medium",
+                            ThinkingLevel::High => "high",
+                            ThinkingLevel::Xhigh | ThinkingLevel::Max => "max",
+                            ThinkingLevel::Off => unreachable!(),
+                        };
+                        body["reasoning_effort"] = json!(effort);
+                    }
                 }
-            } else if !matches!(thinking, ThinkingLevel::Off) {
-                body["reasoning_effort"] = json!(thinking.as_str());
+                ReasoningStyle::Auto if use_deepseek => {
+                    let enabled = !matches!(thinking, ThinkingLevel::Off);
+                    body["thinking"] =
+                        json!({ "type": if enabled { "enabled" } else { "disabled" } });
+                    if enabled {
+                        let effort = match thinking {
+                            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                            ThinkingLevel::Medium => "medium",
+                            ThinkingLevel::High => "high",
+                            ThinkingLevel::Xhigh | ThinkingLevel::Max => "max",
+                            ThinkingLevel::Off => unreachable!(),
+                        };
+                        body["reasoning_effort"] = json!(effort);
+                    }
+                }
+                ReasoningStyle::Auto | ReasoningStyle::Standard => {
+                    if !matches!(thinking, ThinkingLevel::Off) {
+                        body["reasoning_effort"] = json!(thinking.as_str());
+                    }
+                }
             }
         }
         body
@@ -94,15 +150,23 @@ impl NativeProvider for OpenAiCompletionsProvider {
         delta_tx: mpsc::UnboundedSender<StreamDelta>,
         cancel: CancellationToken,
     ) -> Result<AssistantTurn, ProviderError> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let url = self.resolve_http_url();
         let body = self.build_request_body(req);
 
         let mut rb = self
             .http
             .post(&url)
-            .bearer_auth(&self.api_key)
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
+        if !self.api_key.is_empty() {
+            rb = match self.auth_header {
+                AuthHeader::Auto | AuthHeader::Bearer => rb.bearer_auth(&self.api_key),
+                AuthHeader::XApiKey => rb.header("x-api-key", &self.api_key),
+            };
+        }
+        for (k, v) in &self.extra_headers {
+            rb = rb.header(k, v);
+        }
         if self.send_opencode_session {
             rb = rb.header("x-opencode-session", &req.session_id);
         }

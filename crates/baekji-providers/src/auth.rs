@@ -147,6 +147,11 @@ impl AuthStore {
             .filter(|s| !s.is_empty())
     }
 
+    pub fn resolve_api_key_owned(&self, provider: &str, env_vars: &[String]) -> Option<String> {
+        let refs: Vec<&str> = env_vars.iter().map(String::as_str).collect();
+        self.resolve_api_key(provider, &refs)
+    }
+
     pub fn set_api_key(&self, provider: &str, key: &str) -> Result<()> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
@@ -173,26 +178,7 @@ impl AuthStore {
     }
 
     pub fn is_connected(&self, provider: &str) -> bool {
-        match provider {
-            "openai-codex" => self.load().ok().and_then(|s| s.openai_codex).is_some(),
-            "openai" => self
-                .resolve_api_key("openai", &["OPENAI_API_KEY"])
-                .is_some(),
-            "opencode-go" => self
-                .resolve_api_key("opencode-go", &["OPENCODE_API_KEY"])
-                .is_some(),
-            "vercel" | "vercel-ai-gateway" => self
-                .resolve_api_key("vercel", &["AI_GATEWAY_API_KEY"])
-                .is_some(),
-            "openrouter" => self
-                .resolve_api_key("openrouter", &["OPENROUTER_API_KEY"])
-                .is_some(),
-            "anthropic" => self
-                .resolve_api_key("anthropic", &["ANTHROPIC_API_KEY"])
-                .is_some(),
-            "local" => true,
-            _ => false,
-        }
+        crate::registry::ProviderRegistry::default().is_connected(self, provider)
     }
 }
 

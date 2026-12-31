@@ -1,6 +1,6 @@
 use anyhow::Result;
-use baekji_protocol::{CatalogConfig, ThinkingLevel};
-use baekji_providers::AuthStore;
+use baekji_protocol::{AuthHeader, AuthScheme, CatalogConfig, ThinkingLevel};
+use baekji_providers::{AuthStore, ProviderKind, ProviderRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -82,20 +82,46 @@ pub struct ModelCatalog {
     pub models: Vec<CatalogModel>,
     pub fetched_at_unix: u64,
     thinking_overrides: BTreeMap<String, Vec<ThinkingLevel>>,
+    registry: ProviderRegistry,
 }
 
 impl ModelCatalog {
     /// Instant 0ms local load from `baekji`'s own cache (`~/.cache/baekji/models_cache.json`)
-    /// merged with built-in defaults (and optional local Codex cache if present).
-    pub fn load_local(cfg: &CatalogConfig, include_local: bool) -> Self {
+    /// merged with built-in defaults, `harness.yaml` custom providers, and optional local Codex cache.
+    pub fn load_local(
+        cfg: &CatalogConfig,
+        registry: &ProviderRegistry,
+        include_local: bool,
+    ) -> Self {
         let disk = load_disk_cache().unwrap_or_default();
         Self::assemble(
             disk.models,
             disk.fetched_at_unix,
             cfg.exclude_patterns.clone(),
             cfg.thinking_overrides.clone(),
+            registry.clone(),
             include_local,
         )
+    }
+
+    pub fn registry(&self) -> &ProviderRegistry {
+        &self.registry
+    }
+
+    pub fn is_provider_connected(&self, auth: &AuthStore, provider: &str) -> bool {
+        self.registry.is_connected(auth, provider)
+    }
+
+    pub fn connectable_providers(&self) -> Vec<CatalogProvider> {
+        self.registry
+            .connectable()
+            .into_iter()
+            .map(|p| CatalogProvider {
+                id: p.id.clone(),
+                label: p.label.clone(),
+                auth_hint: p.auth_hint.clone(),
+            })
+            .collect()
     }
 
     pub fn is_stale(&self, max_age_hours: u64) -> bool {
@@ -167,7 +193,7 @@ impl ModelCatalog {
             .providers
             .iter()
             .map(|p| {
-                let connected = auth.is_connected(&p.id);
+                let connected = self.registry.is_connected(auth, &p.id);
                 let count = self.models.iter().filter(|m| m.provider == p.id).count();
                 (p, connected, count)
             })
@@ -176,11 +202,12 @@ impl ModelCatalog {
         items
     }
 
-    /// Fetches fresh public model catalogs (`models.dev/api.json` + authenticated `/v1/models`)
+    /// Fetches fresh public model catalogs (`models.dev/api.json` + authenticated `/models` probes)
     /// without depending on any third-party CLI, persists `~/.cache/baekji/models_cache.json`,
     /// and returns the updated `ModelCatalog`.
     pub async fn refresh_remote(
         cfg: &CatalogConfig,
+        registry: &ProviderRegistry,
         auth: &AuthStore,
         include_local: bool,
     ) -> Result<(Self, usize)> {
@@ -190,41 +217,44 @@ impl ModelCatalog {
             .build()?;
 
         let mut remote_models = Vec::new();
-        if let Ok(from_models_dev) = fetch_models_dev(&client).await {
+        if let Ok(from_models_dev) = fetch_models_dev(&client, registry).await {
             remote_models.extend(from_models_dev);
         }
-        if let Ok(from_vercel) = fetch_openai_compat_models(
-            &client,
-            "vercel",
-            "https://ai-gateway.vercel.sh/v1/models",
-            auth.resolve_api_key("vercel", &["AI_GATEWAY_API_KEY"])
-                .as_deref(),
-        )
-        .await
-        {
-            remote_models.extend(from_vercel);
-        }
-        if let Some(key) = auth.resolve_api_key("openai", &["OPENAI_API_KEY"])
-            && let Ok(from_openai) = fetch_openai_compat_models(
+
+        for entry in registry.all() {
+            if !include_local && entry.is_local_default() {
+                continue;
+            }
+            let Some(url) = entry.models_discovery_url() else {
+                continue;
+            };
+            let key = registry.resolve_api_key(auth, &entry.id);
+            let allow_unauthenticated =
+                (entry.is_builtin && !entry.is_overridden && entry.id == "vercel")
+                    || matches!(
+                        &entry.kind,
+                        ProviderKind::Standard(spec) if spec.auth == AuthScheme::None
+                    );
+            if key.is_none() && !allow_unauthenticated {
+                continue;
+            }
+            let auth_header = match &entry.kind {
+                ProviderKind::Standard(spec) => spec.auth_header,
+                _ => AuthHeader::Auto,
+            };
+            let extra_headers = entry.extra_headers_vec();
+            if let Ok(discovered) = fetch_openai_compat_models(
                 &client,
-                "openai",
-                "https://api.openai.com/v1/models",
-                Some(&key),
+                &entry.id,
+                &url,
+                key.as_deref(),
+                auth_header,
+                &extra_headers,
             )
             .await
-        {
-            remote_models.extend(from_openai);
-        }
-        if let Some(key) = auth.resolve_api_key("openrouter", &["OPENROUTER_API_KEY"])
-            && let Ok(from_or) = fetch_openai_compat_models(
-                &client,
-                "openrouter",
-                "https://openrouter.ai/api/v1/models",
-                Some(&key),
-            )
-            .await
-        {
-            remote_models.extend(from_or);
+            {
+                remote_models.extend(discovered);
+            }
         }
 
         let fetched_count = remote_models.len();
@@ -240,6 +270,7 @@ impl ModelCatalog {
             now,
             cfg.exclude_patterns.clone(),
             cfg.thinking_overrides.clone(),
+            registry.clone(),
             include_local,
         );
         Ok((catalog, fetched_count))
@@ -250,53 +281,52 @@ impl ModelCatalog {
         fetched_at_unix: u64,
         exclude_patterns: Vec<String>,
         thinking_overrides: BTreeMap<String, Vec<ThinkingLevel>>,
+        registry: ProviderRegistry,
         include_local: bool,
     ) -> Self {
-        let mut providers = vec![
-            CatalogProvider {
-                id: "openai-codex".into(),
-                label: "ChatGPT Plus/Pro OAuth".into(),
-                auth_hint: "PKCE browser / device-code login".into(),
-            },
-            CatalogProvider {
-                id: "opencode-go".into(),
-                label: "OpenCode Go".into(),
-                auth_hint: "OPENCODE_API_KEY".into(),
-            },
-            CatalogProvider {
-                id: "vercel".into(),
-                label: "Vercel AI Gateway".into(),
-                auth_hint: "AI_GATEWAY_API_KEY".into(),
-            },
-            CatalogProvider {
-                id: "openai".into(),
-                label: "OpenAI API".into(),
-                auth_hint: "OPENAI_API_KEY".into(),
-            },
-            CatalogProvider {
-                id: "openrouter".into(),
-                label: "OpenRouter".into(),
-                auth_hint: "OPENROUTER_API_KEY".into(),
-            },
-            CatalogProvider {
-                id: "anthropic".into(),
-                label: "Anthropic API".into(),
-                auth_hint: "ANTHROPIC_API_KEY".into(),
-            },
-        ];
-        if include_local {
-            providers.push(CatalogProvider {
-                id: "local".into(),
-                label: "Local OpenAI-Compatible".into(),
-                auth_hint: "BAEKJI_LOCAL_BASE_URL (default 127.0.0.1:8080/v1)".into(),
-            });
-        }
+        let providers: Vec<CatalogProvider> = registry
+            .all()
+            .iter()
+            .filter(|p| include_local || !p.is_local_default())
+            .map(|p| CatalogProvider {
+                id: p.id.clone(),
+                label: p.label.clone(),
+                auth_hint: p.auth_hint.clone(),
+            })
+            .collect();
+        let allowed_providers: std::collections::HashSet<&str> =
+            providers.iter().map(|p| p.id.as_str()).collect();
 
         let mut models: Vec<CatalogModel> = Vec::new();
         let mut seen: HashMap<String, usize> = HashMap::new();
 
+        // 0. Collect static models declared in `harness.yaml` (`providers.<id>.models`) — highest priority
+        let mut static_models: Vec<CatalogModel> = Vec::new();
+        let mut static_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entry in registry.all() {
+            for spec in &entry.static_models {
+                let thinking_levels = spec
+                    .thinking_levels
+                    .clone()
+                    .unwrap_or_else(|| infer_thinking_levels(&entry.id, &spec.id, None));
+                let default_thinking = pick_default_thinking(&entry.id, &thinking_levels);
+                let cm = CatalogModel {
+                    provider: entry.id.clone(),
+                    model_id: spec.id.clone(),
+                    context_window: spec.context_window,
+                    input_cost_per_1m: spec.input_cost_per_1m,
+                    output_cost_per_1m: spec.output_cost_per_1m,
+                    thinking_levels,
+                    default_thinking,
+                    supports_vision: spec.supports_vision,
+                };
+                static_keys.insert(cm.canonical_key());
+                static_models.push(cm);
+            }
+        }
+
         let mut upsert_if_allowed = |mut m: CatalogModel, overwrite_metadata: bool| {
-            if !include_local && m.provider.starts_with("local") {
+            if !allowed_providers.contains(m.provider.as_str()) {
                 return;
             }
             let key = m.canonical_key();
@@ -309,7 +339,7 @@ impl ModelCatalog {
                 reconcile_default_thinking(&m.provider, m.default_thinking, &resolved_levels);
             m.thinking_levels = resolved_levels;
             if let Some(&idx) = seen.get(&key) {
-                if overwrite_metadata {
+                if overwrite_metadata && !static_keys.contains(&key) {
                     // Preserve curated display order while preferring fresh remote/disk metadata
                     // (actual context_window and pricing) over stale built-in fallbacks.
                     if m.context_window >= 8_000 {
@@ -328,6 +358,10 @@ impl ModelCatalog {
                 models.push(m);
             }
         };
+
+        for cm in static_models {
+            upsert_if_allowed(cm, false);
+        }
 
         // 1. Optional Codex local cache (for freshest ChatGPT Codex slugs & exact effort levels)
         let codex_local = load_optional_codex_cache();
@@ -377,43 +411,9 @@ impl ModelCatalog {
             models,
             fetched_at_unix,
             thinking_overrides,
+            registry,
         }
     }
-}
-
-pub fn connectable_providers() -> Vec<CatalogProvider> {
-    vec![
-        CatalogProvider {
-            id: "openai-codex".into(),
-            label: "ChatGPT Plus/Pro OAuth".into(),
-            auth_hint: "Official PKCE OAuth login".into(),
-        },
-        CatalogProvider {
-            id: "openai".into(),
-            label: "OpenAI API".into(),
-            auth_hint: "OPENAI_API_KEY".into(),
-        },
-        CatalogProvider {
-            id: "opencode-go".into(),
-            label: "OpenCode Go".into(),
-            auth_hint: "OPENCODE_API_KEY".into(),
-        },
-        CatalogProvider {
-            id: "vercel".into(),
-            label: "Vercel AI Gateway".into(),
-            auth_hint: "AI_GATEWAY_API_KEY".into(),
-        },
-        CatalogProvider {
-            id: "openrouter".into(),
-            label: "OpenRouter".into(),
-            auth_hint: "OPENROUTER_API_KEY".into(),
-        },
-        CatalogProvider {
-            id: "anthropic".into(),
-            label: "Anthropic API".into(),
-            auth_hint: "ANTHROPIC_API_KEY".into(),
-        },
-    ]
 }
 
 fn default_ctx_window() -> u64 {
@@ -501,7 +501,10 @@ fn load_optional_codex_cache() -> Vec<CatalogModel> {
     out
 }
 
-async fn fetch_models_dev(client: &reqwest::Client) -> Result<Vec<CatalogModel>> {
+async fn fetch_models_dev(
+    client: &reqwest::Client,
+    registry: &ProviderRegistry,
+) -> Result<Vec<CatalogModel>> {
     let json: Value = client
         .get("https://models.dev/api.json")
         .send()
@@ -511,14 +514,11 @@ async fn fetch_models_dev(client: &reqwest::Client) -> Result<Vec<CatalogModel>>
         .await?;
 
     let mut out = Vec::new();
-    let provider_map = [
-        ("opencode-go", "opencode-go"),
-        ("vercel", "vercel"),
-        ("openai", "openai"),
-        ("openrouter", "openrouter"),
-        ("anthropic", "anthropic"),
-    ];
-    for (src_key, dst_prov) in provider_map {
+    for entry in registry.all() {
+        let Some(src_key) = entry.models_dev_id.as_deref() else {
+            continue;
+        };
+        let dst_prov = entry.id.as_str();
         let Some(mods) = json
             .get(src_key)
             .and_then(|p| p.get("models"))
@@ -573,10 +573,20 @@ async fn fetch_openai_compat_models(
     provider: &str,
     url: &str,
     api_key: Option<&str>,
+    auth_header: AuthHeader,
+    extra_headers: &[(String, String)],
 ) -> Result<Vec<CatalogModel>> {
     let mut req = client.get(url);
-    if let Some(k) = api_key {
-        req = req.bearer_auth(k);
+    if let Some(k) = api_key
+        && !k.is_empty()
+    {
+        req = match auth_header {
+            AuthHeader::Auto | AuthHeader::Bearer => req.bearer_auth(k),
+            AuthHeader::XApiKey => req.header("x-api-key", k),
+        };
+    }
+    for (k, v) in extra_headers {
+        req = req.header(k, v);
     }
     let json: Value = req.send().await?.error_for_status()?.json().await?;
     let Some(data) = json.get("data").and_then(Value::as_array) else {
@@ -1109,7 +1119,7 @@ mod tests {
             &cfg.exclude_patterns
         ));
 
-        let cat = ModelCatalog::load_local(&cfg, false);
+        let cat = ModelCatalog::load_local(&cfg, &ProviderRegistry::default(), false);
         let codex_lvls = cat.supported_thinking_levels("openai-codex", "gpt-6.2-sol");
         assert!(codex_lvls.contains(&ThinkingLevel::Xhigh));
         assert!(!codex_lvls.contains(&ThinkingLevel::Off));
@@ -1144,7 +1154,14 @@ mod tests {
             default_thinking: Some(ThinkingLevel::High),
             supports_vision: Some(true),
         }];
-        let cat = ModelCatalog::assemble(remote, 123, Vec::new(), BTreeMap::new(), false);
+        let cat = ModelCatalog::assemble(
+            remote,
+            123,
+            Vec::new(),
+            BTreeMap::new(),
+            ProviderRegistry::default(),
+            false,
+        );
         let m = cat
             .find_model("opencode-go", "deepseek-v4.1-flash")
             .expect("deepseek entry present");
@@ -1157,5 +1174,73 @@ mod tests {
         assert_eq!(astra.context_window, 272_000);
         let sol = cat.find_model("openai-codex", "gpt-6.2-sol").unwrap();
         assert_eq!(sol.context_window, 500_000);
+    }
+
+    #[test]
+    fn custom_provider_static_models_take_precedence_over_remote() {
+        use baekji_protocol::{
+            HarnessConfig, ProviderModelSpec, ProviderSpec, ReasoningStyle, WireProtocol,
+        };
+
+        let mut h = HarnessConfig::default();
+        h.providers.insert(
+            "minimax-coding".into(),
+            ProviderSpec {
+                wire: WireProtocol::AnthropicMessages,
+                base_url: "https://api.minimax.io/anthropic".into(),
+                label: Some("MiniMax Coding Plan".into()),
+                auth: AuthScheme::ApiKey,
+                auth_header: AuthHeader::Auto,
+                api_key_env: Some("MINIMAX_API_KEY".into()),
+                extra_headers: BTreeMap::new(),
+                models_dev_id: Some("minimax".into()),
+                models: vec![ProviderModelSpec {
+                    id: "MiniMax-M2.5".into(),
+                    context_window: 204_800,
+                    input_cost_per_1m: Some(0.0),
+                    output_cost_per_1m: Some(0.0),
+                    thinking_levels: Some(vec![ThinkingLevel::Off, ThinkingLevel::High]),
+                    supports_vision: Some(false),
+                }],
+                reasoning_style: ReasoningStyle::Auto,
+            },
+        );
+        let reg = ProviderRegistry::from_config(&h);
+        let remote = vec![
+            CatalogModel {
+                provider: "minimax-coding".into(),
+                model_id: "MiniMax-M2.5".into(),
+                context_window: 999_999,
+                input_cost_per_1m: Some(9.9),
+                output_cost_per_1m: Some(9.9),
+                thinking_levels: vec![ThinkingLevel::Low],
+                default_thinking: Some(ThinkingLevel::Low),
+                supports_vision: Some(true),
+            },
+            CatalogModel {
+                provider: "minimax-coding".into(),
+                model_id: "MiniMax-M3".into(),
+                context_window: 262_144,
+                input_cost_per_1m: Some(0.3),
+                output_cost_per_1m: Some(1.2),
+                thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::High],
+                default_thinking: Some(ThinkingLevel::High),
+                supports_vision: Some(false),
+            },
+        ];
+
+        let cat = ModelCatalog::assemble(remote, 456, Vec::new(), BTreeMap::new(), reg, false);
+        assert!(
+            cat.connectable_providers()
+                .iter()
+                .any(|p| p.id == "minimax-coding" && p.label == "MiniMax Coding Plan")
+        );
+        // Static spec is preserved over remote override
+        let m25 = cat.find_model("minimax-coding", "MiniMax-M2.5").unwrap();
+        assert_eq!(m25.context_window, 204_800);
+        assert_eq!(m25.input_cost_per_1m, Some(0.0));
+        // Additional remote model from models.dev is also merged in
+        let m3 = cat.find_model("minimax-coding", "MiniMax-M3").unwrap();
+        assert_eq!(m3.context_window, 262_144);
     }
 }

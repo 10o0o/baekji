@@ -32,3 +32,50 @@ catalog:
     "openai-codex/*": ["low", "medium", "high", "xhigh", "max"]
     "*deepseek*": ["off", "low", "high", "max"]
     "anthropic/*": ["off", "low", "high", "max"]
+
+# Optional: register custom OpenAI/Anthropic-compatible providers or coding-plan subscriptions.
+# Never put raw API keys here — declare `api_key_env` and authenticate via env vars or `/connect <id>`.
+# Built-in API-key providers (all except `openai-codex`) can also be overridden here.
+#
+# providers:
+#   zai-coding:
+#     label: "Z.ai GLM Coding Plan"
+#     wire: openai-completions            # openai-completions | openai-responses | anthropic-messages
+#     base_url: "https://api.z.ai/api/coding/paas/v4"
+#     api_key_env: "ZAI_API_KEY"
+#     models_dev_id: "zai"                # optional: auto-sync model specs from models.dev
+#     reasoning_style: standard           # auto | standard | deepseek | none
+#
+#   kimi-coding:
+#     label: "Kimi For Coding"
+#     wire: anthropic-messages
+#     base_url: "https://api.kimi.com/coding"
+#     api_key_env: "KIMI_API_KEY"
+#     models_dev_id: "kimi-coding"
+#
+#   minimax-coding:
+#     label: "MiniMax Coding Plan"
+#     wire: anthropic-messages
+#     base_url: "https://api.minimax.io/anthropic"
+#     api_key_env: "MINIMAX_API_KEY"
+#     models_dev_id: "minimax"
+#     models:                             # optional: explicit models take precedence over models.dev
+#       - id: "MiniMax-M2.5"
+#         context_window: 204800
+#         thinking_levels: [off, low, medium, high]
+#
+#   deepseek:
+#     label: "DeepSeek API"
+#     wire: openai-completions
+#     base_url: "https://api.deepseek.com/v1"
+#     api_key_env: "DEEPSEEK_API_KEY"
+#     models_dev_id: "deepseek"
+#     reasoning_style: deepseek
+#
+#   corp-gateway:
+#     label: "Internal OpenAI-Compatible Gateway"
+#     wire: openai-completions
+#     base_url: "https://llm.internal.example/v1"
+#     api_key_env: "CORP_LLM_API_KEY"     # or `auth: none` for unauthenticated local servers
+#     extra_headers:
+#       X-Client-App: "baekji"

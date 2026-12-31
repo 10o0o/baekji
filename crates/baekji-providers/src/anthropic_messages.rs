@@ -1,8 +1,8 @@
 use crate::traits::{NativeProvider, ProviderError, TurnRequest};
 use async_trait::async_trait;
 use baekji_protocol::{
-    AssistantTurn, ContentBlock, Message, Role, StopReason, StreamDelta, ThinkingLevel, TokenUsage,
-    ToolDef,
+    AssistantTurn, AuthHeader, ContentBlock, Message, Role, StopReason, StreamDelta, ThinkingLevel,
+    TokenUsage, ToolDef,
 };
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
@@ -21,6 +21,8 @@ pub struct AnthropicMessagesProvider {
     base_url: String,
     api_key: String,
     send_opencode_session: bool,
+    extra_headers: Vec<(String, String)>,
+    auth_header: AuthHeader,
     http: reqwest::Client,
 }
 
@@ -36,8 +38,20 @@ impl AnthropicMessagesProvider {
             base_url: base_url.into(),
             api_key: api_key.into(),
             send_opencode_session,
+            extra_headers: Vec::new(),
+            auth_header: AuthHeader::Auto,
             http: reqwest::Client::new(),
         }
+    }
+
+    pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    pub fn with_auth_header(mut self, auth_header: AuthHeader) -> Self {
+        self.auth_header = auth_header;
+        self
     }
 
     pub fn build_request_body(&self, req: &TurnRequest) -> Value {
@@ -115,10 +129,18 @@ impl NativeProvider for AnthropicMessagesProvider {
         let mut rb = self
             .http
             .post(&url)
-            .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
+        if !self.api_key.is_empty() {
+            rb = match self.auth_header {
+                AuthHeader::Auto | AuthHeader::XApiKey => rb.header("x-api-key", &self.api_key),
+                AuthHeader::Bearer => rb.bearer_auth(&self.api_key),
+            };
+        }
+        for (k, v) in &self.extra_headers {
+            rb = rb.header(k, v);
+        }
         if self.send_opencode_session {
             rb = rb.header("x-opencode-session", &req.session_id);
         }
