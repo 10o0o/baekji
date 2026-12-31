@@ -6,5 +6,6 @@
 !.env.example
 .DS_Store
 .scratch/
+.oss-style.md
 *.swp
 *.swo
