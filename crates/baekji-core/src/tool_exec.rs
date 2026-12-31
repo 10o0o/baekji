@@ -406,6 +406,11 @@ impl AgentKernel {
             .and_then(|v| v.as_u64())
             .map(|t| t.clamp(1, 3600))
             .unwrap_or(self.cfg.bash_timeout_sec);
+        let force_wait = tc
+            .arguments
+            .get("wait")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let started_edit_seq = self.verify_state.edit_seq;
 
@@ -438,7 +443,13 @@ impl AgentKernel {
         };
 
         let first = self
-            .exec_bash_once(command, opts.clone(), started_edit_seq, cancel.clone())
+            .exec_bash_once(
+                command,
+                opts.clone(),
+                started_edit_seq,
+                force_wait,
+                cancel.clone(),
+            )
             .await;
 
         let res = match first {
@@ -469,7 +480,13 @@ impl AgentKernel {
                         let mut unsandboxed_opts = opts;
                         unsandboxed_opts.sandbox = BashSandboxMode::Off;
                         match self
-                            .exec_bash_once(command, unsandboxed_opts, started_edit_seq, cancel)
+                            .exec_bash_once(
+                                command,
+                                unsandboxed_opts,
+                                started_edit_seq,
+                                force_wait,
+                                cancel,
+                            )
                             .await
                         {
                             BashExecOnce::Backgrounded(bg) => return self.format_bg_result(tc, bg),
@@ -506,9 +523,10 @@ impl AgentKernel {
         command: &str,
         opts: BashOptions,
         started_edit_seq: u64,
+        force_wait: bool,
         cancel: CancellationToken,
     ) -> BashExecOnce {
-        if self.cfg.async_bash.enabled {
+        if self.cfg.async_bash.enabled && !force_wait {
             match self
                 .async_bash
                 .run_or_detach(command, opts, started_edit_seq, cancel)
@@ -542,7 +560,7 @@ impl AgentKernel {
             lines.push(bg.preview);
         }
         lines.push(
-            "[Continuing in background. Proceed with independent read/grep/apply_patch work; completion output will be pushed automatically when finished — do NOT poll.]"
+            "[Continuing in background. Proceed with independent work or end your turn without tool calls to auto-wait and resume with its output (use `wait: true` for sequential builds instead of `sleep` polling).]"
                 .to_string(),
         );
         ok_tool_result(

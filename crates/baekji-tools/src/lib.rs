@@ -39,6 +39,7 @@ pub fn unified_tool_definitions(
         Some(ms) => format!(
             "Execute a bash command ({bash_timeout_sec}s timeout; background '&' daemons survive). \
              Commands running >{}s automatically continue in background and push their completion output into context when finished — continue independent work without polling. \
+             Pass `wait: true` (and `timeout` if needed) for sequential builds, installs, or training that must finish before your next step; never use `sleep` polling loops. \
              Outputs use pass-quiet exit=0 test compression and 1/3 head + 2/3 tail error slicing.",
             ms / 1000
         ),
@@ -89,7 +90,8 @@ pub fn unified_tool_definitions(
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to execute" },
-                    "timeout": { "type": "number", "description": "Optional timeout in seconds" }
+                    "timeout": { "type": "number", "description": "Optional timeout in seconds" },
+                    "wait": { "type": "boolean", "description": "Set true for sequential builds, installs, or training where you must wait for completion instead of detaching after 15s (never use sleep polling loops)" }
                 },
                 "required": ["command"],
                 "additionalProperties": false

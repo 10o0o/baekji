@@ -1,7 +1,7 @@
 use crate::approval::{ApprovalGate, ApprovalRequest, PermissionRules};
 use crate::async_bash::{AsyncBashManager, CompletedBgJob};
 use crate::checkpoint::CheckpointStack;
-use crate::compaction::{compact_history, estimate_messages_tokens};
+use crate::compaction::{estimate_messages_tokens, plan_compaction};
 use crate::hooks::HookRunner;
 use crate::prompt::build_system_prompt;
 use crate::question::{UserQuestionRequest, ask_user_tool_definition};
@@ -99,6 +99,8 @@ pub struct AgentKernel {
     max_steps: usize,
     provider_configured: bool,
     context_budget_tokens: u64,
+    last_api_context_tokens: u64,
+    last_api_msg_count: usize,
 }
 
 impl AgentKernel {
@@ -240,9 +242,11 @@ impl AgentKernel {
             hook_runner,
             skills,
             telemetry: KernelTelemetry::default(),
-            max_steps: 120,
+            max_steps: 200,
             provider_configured: true,
             context_budget_tokens: 180_000,
+            last_api_context_tokens: 0,
+            last_api_msg_count: 0,
         })
     }
 
@@ -394,6 +398,8 @@ impl AgentKernel {
         if !reverted.is_empty() {
             self.read_cache.lock().await.clear();
         }
+        self.last_api_context_tokens = 0;
+        self.last_api_msg_count = 0;
         Ok(Some((prompt_text, reverted)))
     }
 
@@ -411,12 +417,18 @@ impl AgentKernel {
         }
     }
 
-    pub fn estimated_context_tokens(&self) -> u64 {
-        if self.cache_meter.last_context_tokens > 0 {
-            self.cache_meter.last_context_tokens
+    fn estimate_active_context_tokens(&self, active_msgs: &[Message]) -> usize {
+        if self.last_api_context_tokens > 0 && active_msgs.len() >= self.last_api_msg_count {
+            let delta = estimate_messages_tokens(&active_msgs[self.last_api_msg_count..]);
+            (self.last_api_context_tokens as usize).saturating_add(delta)
         } else {
-            estimate_messages_tokens(&self.session.active_messages()) as u64
+            estimate_messages_tokens(active_msgs)
         }
+    }
+
+    pub fn estimated_context_tokens(&self) -> u64 {
+        let active_msgs = self.session.active_messages();
+        self.estimate_active_context_tokens(&active_msgs) as u64
     }
 
     pub fn context_budget_tokens(&self) -> u64 {
@@ -429,6 +441,8 @@ impl AgentKernel {
         self.session = loaded;
         self.read_cache.lock().await.clear();
         self.cache_meter.reset();
+        self.last_api_context_tokens = 0;
+        self.last_api_msg_count = 0;
         self.verify_state = VerifyState::default();
         Ok(msg_count)
     }
@@ -451,13 +465,22 @@ impl AgentKernel {
 
     pub async fn compact_now(&mut self, keep_recent: usize) -> Result<usize> {
         let msgs = self.session.active_messages();
-        let (summary, _kept, dropped) = compact_history(&msgs, keep_recent);
-        if dropped == 0 {
+        let plan = plan_compaction(&msgs, keep_recent);
+        if plan.dropped_count == 0 {
             return Ok(0);
         }
-        self.session.append_compaction(summary, dropped)?;
+        self.session.append_compaction_with_kept(
+            plan.summary,
+            plan.dropped_count,
+            plan.preserved_users,
+            plan.kept_messages,
+        )?;
         self.read_cache.lock().await.clear();
-        Ok(dropped)
+        self.last_api_context_tokens = 0;
+        self.last_api_msg_count = 0;
+        self.cache_meter.last_context_tokens =
+            estimate_messages_tokens(&self.session.active_messages()) as u64;
+        Ok(plan.dropped_count)
     }
 
     /// Executes an isolated `Claude` CLI (`stream-json`) diff evaluation (`/eval`, `--eval`).
@@ -574,7 +597,14 @@ impl AgentKernel {
             });
         }
 
-        for _ in 0..self.max_steps {
+        let nudge_step = if self.max_steps >= 10 {
+            Some((self.max_steps * 85) / 100)
+        } else {
+            None
+        };
+        let mut convergence_nudged = false;
+
+        for step_idx in 0..self.max_steps {
             if cancel.is_cancelled() {
                 last_stop = StopReason::Aborted;
                 break;
@@ -584,22 +614,45 @@ impl AgentKernel {
             self.ingest_completed_bg_jobs(&delta_tx, json_tx.as_ref())
                 .await?;
 
+            // One-shot convergence nudge at 85% of step budget so long investigations pivot cleanly
+            // into editing and end-to-end verification before hitting `max_steps`.
+            if !convergence_nudged
+                && let Some(threshold_step) = nudge_step
+                && step_idx >= threshold_step
+            {
+                convergence_nudged = true;
+                let remaining = self.max_steps.saturating_sub(step_idx);
+                let nudge = format!(
+                    "[step budget notice] You have used {step_idx}/{} steps ({remaining} steps remaining). Stop broad exploration now, apply your minimal fix, verify end-to-end, and conclude.",
+                    self.max_steps
+                );
+                let _ = delta_tx.send(StreamDelta::Status(nudge.clone()));
+                self.session
+                    .append_message(Message::custom("step_budget_nudge", nudge))?;
+            }
+
             // Proactive compaction guard when history exceeds effective safety window
             // (`min(budget - reserve_tokens, budget * 90%)`, matching Codex effective-window practice).
+            // Prefer actual last-turn API prompt tokens + delta of newly appended messages over
+            // coarse full-history `chars / 4` estimation to prevent premature compaction.
             let active_msgs = self.session.active_messages();
             let compact_threshold = effective_compaction_threshold(
                 self.context_budget_tokens,
                 self.cfg.context.reserve_tokens,
             );
-            if compact_threshold > 0 && estimate_messages_tokens(&active_msgs) > compact_threshold {
+            if compact_threshold > 0
+                && self.estimate_active_context_tokens(&active_msgs) > compact_threshold
+            {
                 let _ = self.compact_now(12).await;
             }
 
+            let req_messages = self.session.active_messages();
+            let sent_msg_count = req_messages.len();
             let req = TurnRequest {
                 session_id: self.session.session_id(),
                 model_id: self.active_model.model_id.clone(),
                 system_prompt: self.system_prompt.clone(),
-                messages: self.session.active_messages(),
+                messages: req_messages,
                 tools: self.tools.clone(),
                 thinking: self.active_model.thinking,
                 max_tokens: None,
@@ -635,6 +688,11 @@ impl AgentKernel {
             self.telemetry.steps += 1;
             self.cache_meter
                 .record_with_model(&self.active_model.canonical_key(), &turn.usage);
+            let api_prompt_tokens = turn.usage.total_prompt();
+            if api_prompt_tokens > 0 {
+                self.last_api_context_tokens = api_prompt_tokens;
+                self.last_api_msg_count = sent_msg_count;
+            }
             run_usage.add_assign(&turn.usage);
             last_stop = turn.stop_reason;
 
@@ -663,7 +721,7 @@ impl AgentKernel {
                     let joined = self.async_bash.join_all_pending().await;
                     if !joined.is_empty() {
                         self.telemetry.async_barrier_joins += joined.len();
-                        let needs_followup = self
+                        let _ = self
                             .record_bg_completions(
                                 &joined,
                                 "kernel_end_barrier",
@@ -671,9 +729,9 @@ impl AgentKernel {
                                 json_tx.as_ref(),
                             )
                             .await?;
-                        if needs_followup {
-                            continue;
-                        }
+                        // Always return 1 turn to the model after joining background job(s) so it
+                        // can inspect exit=0 build/training output and run follow-up steps or conclude.
+                        continue;
                     }
                 }
                 break;
@@ -1196,12 +1254,14 @@ mod tests {
 
     struct ScriptedProvider {
         turns: Mutex<VecDeque<Result<AssistantTurn, ProviderError>>>,
+        seen_requests: Mutex<Vec<Vec<Message>>>,
     }
 
     impl ScriptedProvider {
         fn new(turns: Vec<Result<AssistantTurn, ProviderError>>) -> Self {
             Self {
                 turns: Mutex::new(turns.into()),
+                seen_requests: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1216,10 +1276,11 @@ mod tests {
         }
         async fn stream_turn(
             &self,
-            _req: &TurnRequest,
+            req: &TurnRequest,
             _delta_tx: mpsc::UnboundedSender<StreamDelta>,
             _cancel: CancellationToken,
         ) -> Result<AssistantTurn, ProviderError> {
+            self.seen_requests.lock().await.push(req.messages.clone());
             self.turns
                 .lock()
                 .await
@@ -1349,7 +1410,12 @@ mod tests {
                 }],
                 StopReason::ToolUse,
             )),
-            // Turn 5: model tries to finish while bg-1 is running -> kernel barrier joins cleanly!
+            // Turn 5: model yields while bg-1 is running -> kernel barrier joins cleanly and resumes!
+            Ok(mk_turn(
+                vec![ContentBlock::text("Waiting for background command...")],
+                StopReason::Stop,
+            )),
+            // Turn 6: model receives completed exit=0 bg-1 output and finishes cleanly.
             Ok(mk_turn(
                 vec![ContentBlock::text("All done!")],
                 StopReason::Stop,
@@ -1369,7 +1435,7 @@ mod tests {
             router,
             route.clone(),
             route.active_model,
-            provider,
+            provider.clone(),
             Arc::new(DummyEval),
             sess,
         )
@@ -1390,6 +1456,12 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("app.py")).unwrap(),
             "x = 2\n"
+        );
+        let seen = provider.seen_requests.lock().await;
+        assert_eq!(seen.len(), 6);
+        assert!(
+            seen[5].iter().any(|m| m.plain_text().contains("BG_OK")),
+            "Turn 6 must receive the joined exit=0 background output"
         );
 
         let mut saw_agent_end = false;
@@ -1584,6 +1656,266 @@ mod tests {
         assert_eq!(effective_compaction_threshold(500_000, 24_576), 450_000);
         // 1M DeepSeek window: 90% = 900,000
         assert_eq!(effective_compaction_threshold(1_000_000, 24_576), 900_000);
+    }
+
+    fn build_test_kernel(
+        tmp: &Path,
+        cfg: HarnessConfig,
+        provider: Arc<ScriptedProvider>,
+    ) -> AgentKernel {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let profiles = ProfilesConfig::load(root.join("examples/profiles.yaml")).unwrap();
+        let router = Arc::new(SubscriptionRouter::new(
+            cfg.clone(),
+            profiles,
+            AuthStore::new(tmp.join("auth.json")),
+        ));
+        let route = router
+            .resolve_initial_route(
+                Some("multi"),
+                Some("opencode-go/deepseek-v4.1-flash#high"),
+                false,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let sess = SessionTree::create(
+            tmp.join("sess.jsonl"),
+            &tmp.to_string_lossy(),
+            "opencode-go/deepseek-v4.1-flash",
+        )
+        .unwrap();
+        AgentKernel::with_provider(
+            tmp.to_path_buf(),
+            cfg,
+            router,
+            route.clone(),
+            route.active_model,
+            provider,
+            Arc::new(DummyEval),
+            sess,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn compact_now_preserves_original_prompt_and_recent_messages_without_orphan_tool_results()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let mut kernel = build_test_kernel(tmp.path(), HarnessConfig::default(), provider);
+
+        let full_goal = format!("FULL_SPEC_BEGIN {} FULL_SPEC_END", "detail ".repeat(80));
+        kernel
+            .session_mut()
+            .append_message(Message::user(full_goal.clone()))
+            .unwrap();
+        for i in 0..8 {
+            let cid = format!("tc_{i}");
+            kernel
+                .session_mut()
+                .append_message(Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolCall {
+                        id: cid.clone(),
+                        name: "bash".into(),
+                        arguments: json!({ "command": format!("echo step_{i}") }),
+                        raw_input: None,
+                        is_custom_grammar: false,
+                    }],
+                    tool_result: None,
+                    custom_type: None,
+                    usage: None,
+                    stop_reason: Some(StopReason::ToolUse),
+                    response_id: None,
+                    timestamp_ms: 0,
+                })
+                .unwrap();
+            kernel
+                .session_mut()
+                .append_message(Message::tool_result(baekji_protocol::ToolResultData {
+                    tool_call_id: cid,
+                    tool_name: "bash".into(),
+                    content: format!("output_{i}"),
+                    is_error: false,
+                    is_custom_grammar: false,
+                    details: None,
+                }))
+                .unwrap();
+        }
+
+        // keep_recent = 3 lands on a ToolResult; compaction must retain recent messages cleanly.
+        let dropped = kernel.compact_now(3).await.unwrap();
+        assert!(dropped > 0);
+
+        let active = kernel.session().active_messages();
+        assert!(
+            active.len() >= 4,
+            "expected user + summary + kept tail, got {}",
+            active.len()
+        );
+        assert_eq!(active[0].role, Role::User);
+        assert_eq!(active[0].plain_text(), full_goal);
+        assert_eq!(active[1].role, Role::Custom);
+        assert!(active[1].plain_text().contains("<compacted_history>"));
+        assert!(
+            matches!(active[2].role, Role::User | Role::Assistant),
+            "kept tail must start on User/Assistant boundary, got {:?}",
+            active[2].role
+        );
+
+        // Reloading from disk must reproduce the exact same messages with zero orphan ToolResults.
+        let reloaded = SessionTree::load(tmp.path().join("sess.jsonl")).unwrap();
+        let reloaded_msgs = reloaded.active_messages();
+        assert_eq!(reloaded_msgs.len(), active.len());
+        let mut seen_call_ids = std::collections::HashSet::new();
+        for m in &reloaded_msgs {
+            for tc in m.tool_calls() {
+                seen_call_ids.insert(tc.id);
+            }
+            if m.role == Role::ToolResult {
+                let id = &m.tool_result.as_ref().unwrap().tool_call_id;
+                assert!(seen_call_ids.contains(id), "orphan ToolResult {id}");
+            }
+        }
+        assert!(
+            reloaded_msgs
+                .iter()
+                .any(|m| m.plain_text().contains("output_7"))
+        );
+    }
+
+    #[tokio::test]
+    async fn proactive_compaction_prefers_api_context_tokens_over_chars_estimate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut huge_turn = mk_turn(vec![ContentBlock::text("step 1")], StopReason::ToolUse);
+        huge_turn.usage.input = 500;
+        huge_turn.usage.cache_read = 500;
+        huge_turn.message.content = vec![ContentBlock::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({ "command": "echo ok" }),
+            raw_input: None,
+            is_custom_grammar: false,
+        }];
+        let done_turn = mk_turn(vec![ContentBlock::text("done")], StopReason::Stop);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(huge_turn), Ok(done_turn)]));
+        let mut kernel = build_test_kernel(tmp.path(), HarnessConfig::default(), provider.clone());
+        // Tight 10,000-token budget (threshold = 9,000 with reserve 0).
+        kernel.cfg.context.reserve_tokens = 0;
+        kernel.set_context_budget(10_000);
+
+        // Pre-seed history with large ASCII payload (~12,500 chars/4 tokens) that would trigger
+        // naive `chars/4`, while last API usage reports only 2,000 actual prompt tokens.
+        kernel
+            .session_mut()
+            .append_message(Message::user("x".repeat(50_000)))
+            .unwrap();
+        kernel.last_api_context_tokens = 2_000;
+        kernel.last_api_msg_count = 1;
+
+        let (dtx, _drx) = mpsc::unbounded_channel();
+        let rep = kernel
+            .run_prompt("short follow-up", dtx, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(rep.final_text, "done");
+        assert!(
+            !kernel
+                .session()
+                .active_messages()
+                .iter()
+                .any(|m| m.custom_type.as_deref() == Some("compaction_summary")),
+            "must NOT prematurely compact when API-measured context + delta is below threshold"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_wait_true_bypasses_async_detach_and_runs_to_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = HarnessConfig::default();
+        cfg.async_bash.enabled = true;
+        cfg.async_bash.detach_floor_ms = 80;
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(mk_turn(
+                vec![ContentBlock::ToolCall {
+                    id: "w1".into(),
+                    name: "bash".into(),
+                    arguments: json!({
+                        "command": "sleep 0.25 && echo SYNC_WAIT_DONE",
+                        "wait": true
+                    }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                StopReason::ToolUse,
+            )),
+            Ok(mk_turn(
+                vec![ContentBlock::text("finished")],
+                StopReason::Stop,
+            )),
+        ]));
+
+        let mut kernel = build_test_kernel(tmp.path(), cfg, provider.clone());
+        let (dtx, _drx) = mpsc::unbounded_channel();
+        let rep = kernel
+            .run_prompt("run build", dtx, None, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(rep.final_text, "finished");
+        assert_eq!(rep.telemetry.async_detaches, 0);
+        assert_eq!(rep.telemetry.async_barrier_joins, 0);
+        let seen = provider.seen_requests.lock().await;
+        assert!(
+            seen[1]
+                .iter()
+                .any(|m| m.plain_text().contains("SYNC_WAIT_DONE")),
+            "Turn 2 must immediately receive foreground stdout when wait=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn step_budget_nudge_fires_once_at_85_percent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = Vec::new();
+        for i in 0..19 {
+            scripted.push(Ok(mk_turn(
+                vec![ContentBlock::ToolCall {
+                    id: format!("s{i}"),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "true" }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                StopReason::ToolUse,
+            )));
+        }
+        scripted.push(Ok(mk_turn(
+            vec![ContentBlock::text("done")],
+            StopReason::Stop,
+        )));
+
+        let provider = Arc::new(ScriptedProvider::new(scripted));
+        let mut kernel = build_test_kernel(tmp.path(), HarnessConfig::default(), provider.clone());
+        kernel.set_max_steps(20); // 85% = step_idx 17
+
+        let (dtx, _drx) = mpsc::unbounded_channel();
+        let rep = kernel
+            .run_prompt("investigate", dtx, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(rep.final_text, "done");
+
+        let nudges: Vec<_> = kernel
+            .session()
+            .active_messages()
+            .into_iter()
+            .filter(|m| m.custom_type.as_deref() == Some("step_budget_nudge"))
+            .collect();
+        assert_eq!(nudges.len(), 1, "nudge must fire exactly once");
+        assert!(nudges[0].plain_text().contains("17/20"));
     }
 
     #[test]

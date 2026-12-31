@@ -123,7 +123,7 @@ struct Cli {
     cwd: Option<PathBuf>,
 
     /// Maximum turns per prompt.
-    #[arg(long = "max-steps", default_value_t = 120)]
+    #[arg(long = "max-steps", default_value_t = 200)]
     max_steps: usize,
 
     #[command(subcommand)]
@@ -352,6 +352,15 @@ async fn main() -> Result<()> {
         AgentKernel::new_interactive(&cwd, harness_cfg, router, route, &session_path)?
     };
     kernel.set_max_steps(cli.max_steps);
+    let include_local = kernel.route().profile_name.starts_with("local")
+        || kernel.active_model().provider.starts_with("local");
+    let local_catalog = tui::ModelCatalog::load_local(&kernel.config().catalog, include_local);
+    if let Some(ctx) = local_catalog.context_window_for(
+        &kernel.active_model().provider,
+        &kernel.active_model().model_id,
+    ) {
+        kernel.set_context_budget(ctx);
+    }
 
     if let Some(prompt_text) = &cli.prompt {
         let cancel = CancellationToken::new();

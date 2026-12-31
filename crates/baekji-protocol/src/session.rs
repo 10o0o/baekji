@@ -25,6 +25,10 @@ pub enum SessionEntryKind {
     Compaction {
         summary: String,
         dropped_count: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preserved_users: Vec<Message>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept_messages: Vec<Message>,
     },
     Label {
         name: String,
@@ -144,9 +148,21 @@ impl SessionTree {
     }
 
     pub fn append_compaction(&mut self, summary: String, dropped_count: usize) -> Result<String> {
+        self.append_compaction_with_kept(summary, dropped_count, Vec::new(), Vec::new())
+    }
+
+    pub fn append_compaction_with_kept(
+        &mut self,
+        summary: String,
+        dropped_count: usize,
+        preserved_users: Vec<Message>,
+        kept_messages: Vec<Message>,
+    ) -> Result<String> {
         self.append(SessionEntryKind::Compaction {
             summary,
             dropped_count,
+            preserved_users,
+            kept_messages,
         })
     }
 
@@ -208,11 +224,18 @@ impl SessionTree {
         for entry in &chain[start_idx..] {
             match &entry.kind {
                 SessionEntryKind::Message { message } => msgs.push(message.clone()),
-                SessionEntryKind::Compaction { summary, .. } => {
+                SessionEntryKind::Compaction {
+                    summary,
+                    preserved_users,
+                    kept_messages,
+                    ..
+                } => {
+                    msgs.extend(preserved_users.iter().cloned());
                     msgs.push(Message::custom(
                         "compaction_summary",
                         format!("<compacted_history>\n{summary}\n</compacted_history>"),
                     ));
+                    msgs.extend(kept_messages.iter().cloned());
                 }
                 SessionEntryKind::Header(_) | SessionEntryKind::Label { .. } => {}
             }
@@ -286,6 +309,21 @@ mod tests {
         let rewound = tree2.rewind_last_user_turn().unwrap();
         assert_eq!(rewound, "after-compact");
         assert_eq!(tree2.active_messages().len(), 1);
+
+        tree2
+            .append_compaction_with_kept(
+                "kept summary".into(),
+                4,
+                vec![Message::user("original full prompt")],
+                vec![Message::user("recent turn")],
+            )
+            .unwrap();
+        let reloaded2 = SessionTree::load(&path).unwrap();
+        let msgs3 = reloaded2.active_messages();
+        assert_eq!(msgs3.len(), 3);
+        assert_eq!(msgs3[0].plain_text(), "original full prompt");
+        assert!(msgs3[1].plain_text().contains("kept summary"));
+        assert_eq!(msgs3[2].plain_text(), "recent turn");
         let _ = fs::remove_dir_all(dir);
     }
 }

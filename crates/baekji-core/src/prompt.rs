@@ -13,7 +13,7 @@ pub fn build_system_prompt(
     let is_codex = model.is_codex_grammar_model();
     let bash_line = if cfg.async_bash.enabled {
         format!(
-            "- Long failing `bash` outputs are sliced to 1/3 head + 2/3 tail (passing `exit=0` test logs keep the final {} summary lines) with full log paths. Commands running >{}s continue in background and auto-push completion output into context — continue independent work without polling.",
+            "- Long failing `bash` outputs are sliced to 1/3 head + 2/3 tail (passing `exit=0` test logs keep the final {} summary lines) with full log paths. Commands running >{}s continue in background and auto-push completion output into context — continue independent work without polling, or pass `wait: true` for sequential builds/installs/training that must finish first (never run `sleep` polling loops).",
             cfg.output_slicer.pass_quiet_tail_lines,
             cfg.async_bash.detach_floor_ms / 1000
         )
@@ -27,7 +27,7 @@ pub fn build_system_prompt(
     let verify_line = if is_codex {
         "- During iteration run narrow targeted tests for speed, then BEFORE finishing run the full affected test file(s)/module suite (not just a single `-k` filter) via `bash` and confirm exit code 0 with zero sibling regressions; do not install unrelated optional backends/dependencies just to run unrelated suites in a giant monolithic test file (run the full test class/module covering your changes instead)."
     } else {
-        "- Run targeted test files/cases first rather than full test suites repeatedly; before finishing any code change, run the relevant test/build command via `bash` and confirm exit code 0."
+        "- Run targeted test files/cases first rather than full test suites repeatedly; before finishing any code or environment/config change, verify all requested behaviors end-to-end (tests, builds, or runtime checks) via `bash` and confirm exit code 0."
     };
 
     let mut prompt = format!(
