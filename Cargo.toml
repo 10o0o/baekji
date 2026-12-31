@@ -31,7 +31,7 @@ grep-searcher = "0.1"
 ignore = "0.4"
 landlock = "0.4"
 rand = "0.8"
-ratatui = "0.29"
+ratatui = "0.30"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "zstd"] }
 serde = { version = "1", features = ["derive"] }
