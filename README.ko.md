@@ -89,7 +89,7 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 - 핵심 도구 4종: `read`(중복 읽기 방지, 심볼 아웃라인), 인프로세스 `grep`(`ripgrep`), 무상태 `bash`(즉시 `stdin` EOF, `&` 백그라운드 프로세스 보존, 15초 무폴링 비동기 분리, 통과한 테스트 출력 자동 압축), 4단계 퍼지 `apply_patch`만 남겼습니다.
 - 네이티브 프로토콜 직결: 중간 래퍼 없이 OpenAI Responses(WebSocket, SSE 폴백, Codex Lark Grammar), OpenAI Chat Completions(`reasoning_content` 보존), Anthropic Messages(프롬프트 캐시 지점)와 직접 통신합니다.
-- 터미널 중심 TUI: 네이티브 터미널 스크롤백과 드래그 복사가 항상 동시에 동작하는 하단 고정 인라인 TUI, 스트리밍 실시간 표 렌더링, TUI 전용 `ask_user` 구조화 질문 카드, 클립보드 이미지 붙여넣기(`Alt+V` / `Ctrl+V` → `[Image #N]`), OS 샌드박스 기반 `auto-edit` 승인, `/undo`와 `/rewind`, 분기형 `.jsonl` 세션, 선택형 0토큰 셸 훅을 제공합니다.
+- 터미널 중심 TUI: 종료 시 터미널을 깔끔하게 복원하는 AlternateScreen TUI, 스트리밍 중 히스토리 스크롤 락을 지원하는 부드러운 마우스 휠 스크롤, 드래그·더블/트리플클릭 자동 복사, 스트리밍 실시간 표 렌더링, 4탭 인터랙티브 `/permissions` 패널, TUI 전용 `ask_user` 구조화 질문 카드, 클립보드 이미지 붙여넣기(`Alt+V` / `Ctrl+V` → `[Image #N]`), OS 샌드박스 기반 `auto-edit` 승인, `/undo`와 `/rewind`, 분기형 `.jsonl` 세션, 선택형 0토큰 셸 훅을 제공합니다.
 - 의도적으로 뺀 기능: 무거운 플러그인 런타임, 수만 토큰짜리 프롬프트 고정 비용, Node.js나 Python 의존성, 타사 도구 인증 파일 접근은 넣지 않았습니다.
 
 ## 벤치마크
@@ -200,6 +200,8 @@ TUI에서 `/connect`를 실행하거나 표준 API 키 환경변수를 설정하
 | `crates/baekji-tools` | 4툴(`read`, 인프로세스 `grep`, `bash`, 4단계 `apply_patch`), 시크릿과 파괴적 명령 가드, 출력 슬라이서 |
 | `crates/baekji-core` | 에이전트 루프, 15초 무폴링 비동기 bash, 승인 게이트, 턴 체크포인트, 셸 훅, 자동 컴팩션 |
 | `crates/baekji` | CLI 진입점(`baekji`)과 `ratatui` TUI |
+
+세부 설계와 크레이트 경계는 [`docs/architecture.md`](docs/architecture.md), 버전별 변경 이력은 [`CHANGELOG.md`](CHANGELOG.md)에서 확인할 수 있습니다.
 
 ## 개발 검증
 

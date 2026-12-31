@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to `baekji` are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.0.4] - 2026-12-31
+
+### Added
+- Interactive 4-tab `/permissions` panel for inspecting and editing `allow`/`ask`/`deny` command rules and approval modes (`suggest`, `auto-edit`, `full-auto`).
+- Full-screen AlternateScreen TUI with clean terminal restore on exit, smooth mouse-wheel scrolling, history scroll-lock while streaming, and built-in drag / double-click / triple-click auto-copy.
+- Effective 240k automatic compaction ceiling and improved manual `compact_now` retention.
+- Real TUI demo GIF, static screenshot, GitHub social preview, `docs/architecture.md`, PR template, and Dependabot configuration.
+
+### Changed
+- Polished TUI visual hierarchy: distinct user prompt block, fixed 2-column assistant alignment axis, tool tree rails, and status bar badges.
+- Improved `Ctrl+C` ergonomics (clears active input first; double `Ctrl+C` on an empty prompt exits cleanly).
+- Added 60ms debounced full-transcript reflow on split/fullscreen terminal resize.
+
+## [0.0.3] - 2026-12-31
+
+### Added
+- One-line native installer (`install.sh` with SHA-256 verification and optional `bkj` alias), Homebrew tap (`brew install 10o0o/tap/baekji`), `crates.io` package, and `[package.metadata.binstall]` prebuilt binary support.
+- Community docs: `CONTRIBUTING.md`, `SECURITY.md`, and GitHub issue templates.
+- TUI-only structured `ask_user` prompt cards, `/permissions` CLI CRUD, and `bwrap` cache directory allowance.
+- Synchronous `bash` `wait: true` parameter for sequential builds/installs that should not auto-detach after 15s.
+
+### Fixed
+- Compaction amnesia on long sessions and tighter context-budget tracking.
+- Raised default `--max-steps` to `200` for deep monorepo investigations.
+
+## [0.0.2] - 2026-12-31
+
+### Added
+- Static `x86_64-unknown-linux-musl` release binary for container/cleanroom compatibility.
+- Codex-style OS child sandboxing (`bwrap` / Landlock / `sandbox-exec`), auto-escalation prompts, and learned command-prefix approvals (`[a]`).
+- Dynamic automatic compaction using real context windows from the remote model catalog (`models.dev`) with 90% effective budget scaling.
+- 4-way footprint & 1st-party benchmark tables and SVG charts in README.
+
+### Fixed
+- DeepSeek `reasoning_effort` forwarding and exponential backoff retries on transient HTTP 429 rate limits.
+- macOS release workflow (`macos-latest`) and `musl-gcc` cross-build flags.
+
+## [0.0.1] - 2026-12-30
+
+### Added
+- Initial public release of `baekji`: five-crate Rust workspace (`baekji-protocol`, `baekji-providers`, `baekji-tools`, `baekji-core`, `baekji`).
+- Four core tools (`read`, in-process `grep`, stateless `bash`, 4-pass fuzzy `apply_patch`), native OpenAI Responses / Chat Completions / Anthropic Messages wires, branching `.jsonl` sessions, `/undo` and `/rewind` checkpoints, and zero-token shell hooks.
+
+[0.0.4]: https://github.com/10o0o/baekji/compare/v0.0.3...v0.0.4
+[0.0.3]: https://github.com/10o0o/baekji/compare/v0.0.2...v0.0.3
+[0.0.2]: https://github.com/10o0o/baekji/compare/v0.0.1...v0.0.2
+[0.0.1]: https://github.com/10o0o/baekji/releases/tag/v0.0.1

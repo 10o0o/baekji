@@ -89,7 +89,7 @@ Most coding agents keep adding layers: longer system prompts, dozens of overlapp
 
 - Four focused tools: `read` (duplicate-read guard and symbol outline), in-process `grep` (`ripgrep`), stateless `bash` (instant `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, pass-quiet test log slicing), and 4-pass fuzzy `apply_patch`.
 - Direct native wires: OpenAI Responses (WebSocket with SSE fallback and Codex Lark Grammar), OpenAI Chat Completions (`reasoning_content` preserved), and Anthropic Messages (prompt-cache breakpoints) with no wrapper runtime in between.
-- Practical terminal UI: bottom-anchored inline TUI with native terminal scrollback and drag-to-copy always active, streaming Markdown with live column-aligned tables, TUI-only structured `ask_user` prompts, inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), OS-sandboxed `auto-edit` approvals, `/undo` and `/rewind`, branching `.jsonl` sessions, and opt-in zero-token shell hooks.
+- Practical terminal UI: AlternateScreen TUI with clean terminal restore on exit, smooth mouse-wheel scrolling with history scroll-lock, drag/double-click/triple-click auto-copy, streaming Markdown with live column-aligned tables, interactive 4-tab `/permissions` panel, TUI-only structured `ask_user` prompts, inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), OS-sandboxed `auto-edit` approvals, `/undo` and `/rewind`, branching `.jsonl` sessions, and opt-in zero-token shell hooks.
 - Intentionally omitted: no plugin runtime, no multi-thousand-token prompt overhead, no Node.js or Python dependency, and no reading credentials from third-party tools.
 
 ## Benchmarks
@@ -200,6 +200,8 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 | `crates/baekji-tools` | `read`, in-process `grep`, `bash`, 4-pass `apply_patch`, safety guards, output slicer |
 | `crates/baekji-core` | Agent loop, 15s zero-poll async bash, approval gate, checkpoints, hooks, compaction |
 | `crates/baekji` | CLI entrypoint (`baekji`) and `ratatui` TUI |
+
+See [`docs/architecture.md`](https://github.com/10o0o/baekji/blob/main/docs/architecture.md) for the design overview and [`CHANGELOG.md`](https://github.com/10o0o/baekji/blob/main/CHANGELOG.md) for release history.
 
 ## Development
 
