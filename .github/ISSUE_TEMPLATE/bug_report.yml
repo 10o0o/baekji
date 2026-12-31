@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in baekji
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `baekji` in ...
+        2. Type ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: baekji version
+      description: Output of `baekji --version`
+      placeholder: "baekji 0.0.2"
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, terminal emulator, and active provider/model (never paste API keys or tokens).
+      placeholder: "Ubuntu 24.04 / Ghostty / openai-codex"
+    validations:
+      required: true

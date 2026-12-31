@@ -1,0 +1,27 @@
+name: Feature Request
+description: Propose a focused improvement that fits baekji's minimal design
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What workflow or friction are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the smallest, cleanest way this could work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Trade-offs & minimalism check
+      description: Does this add new dependencies, prompt tokens, or runtime overhead?
+    validations:
+      required: false
