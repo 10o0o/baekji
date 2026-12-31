@@ -733,6 +733,7 @@ fn reconcile_default_thinking(
         return None;
     }
     if let Some(d) = current_default
+        && d != ThinkingLevel::Off
         && levels.contains(&d)
     {
         return Some(d);
@@ -750,7 +751,14 @@ fn pick_default_thinking(provider: &str, levels: &[ThinkingLevel]) -> Option<Thi
     if levels.contains(&ThinkingLevel::Medium) {
         return Some(ThinkingLevel::Medium);
     }
-    levels.first().copied()
+    if levels.contains(&ThinkingLevel::High) {
+        return Some(ThinkingLevel::High);
+    }
+    levels
+        .iter()
+        .copied()
+        .find(|&l| l != ThinkingLevel::Off)
+        .or_else(|| levels.first().copied())
 }
 
 fn is_non_coding_media_model(id: &str) -> bool {
@@ -1242,5 +1250,65 @@ mod tests {
         // Additional remote model from models.dev is also merged in
         let m3 = cat.find_model("minimax-coding", "MiniMax-M3").unwrap();
         assert_eq!(m3.context_window, 262_144);
+    }
+
+    #[test]
+    fn custom_provider_reasoning_models_default_to_enabled_thinking_and_heal_cached_off() {
+        use baekji_protocol::{HarnessConfig, ProviderSpec, ReasoningStyle, WireProtocol};
+
+        let mut h = HarnessConfig::default();
+        h.providers.insert(
+            "coralbricks".into(),
+            ProviderSpec {
+                wire: WireProtocol::OpenaiCompletions,
+                base_url: "https://inference.coralbricks.ai/v1".into(),
+                label: Some("CoralBricks".into()),
+                auth: AuthScheme::ApiKey,
+                auth_header: AuthHeader::Auto,
+                api_key_env: Some("CORAL_API_KEY".into()),
+                extra_headers: BTreeMap::new(),
+                models_dev_id: None,
+                models: Vec::new(),
+                reasoning_style: ReasoningStyle::Standard,
+            },
+        );
+        let reg = ProviderRegistry::from_config(&h);
+
+        // Fresh pick_default_thinking prefers High over Off for `[off, low, high, max]`
+        let levels = vec![
+            ThinkingLevel::Off,
+            ThinkingLevel::Low,
+            ThinkingLevel::High,
+            ThinkingLevel::Max,
+        ];
+        assert_eq!(
+            pick_default_thinking("coralbricks", &levels),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            pick_default_thinking("coralbricks", &[ThinkingLevel::Off, ThinkingLevel::Low]),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            pick_default_thinking("coralbricks", &[ThinkingLevel::Off]),
+            Some(ThinkingLevel::Off)
+        );
+
+        // Legacy cached disk entry with `default_thinking: Some(Off)` is healed to `High` on load
+        let remote = vec![CatalogModel {
+            provider: "coralbricks".into(),
+            model_id: "deepseek-v4.1-flash-fast".into(),
+            context_window: 1_048_576,
+            input_cost_per_1m: None,
+            output_cost_per_1m: None,
+            thinking_levels: levels,
+            default_thinking: Some(ThinkingLevel::Off),
+            supports_vision: None,
+        }];
+        let cat = ModelCatalog::assemble(remote, 789, Vec::new(), BTreeMap::new(), reg, false);
+        assert_eq!(
+            cat.default_thinking_for("coralbricks", "deepseek-v4.1-flash-fast"),
+            Some(ThinkingLevel::High)
+        );
     }
 }

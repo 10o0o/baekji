@@ -420,6 +420,42 @@ impl AgentKernel {
         self.context_budget_tokens
     }
 
+    /// Effective token ceiling at which proactive auto-compaction triggers
+    /// (`min(budget - reserve_tokens, budget * 90%, auto_compact_cap_tokens)`).
+    pub fn effective_context_limit_tokens(&self) -> u64 {
+        effective_compaction_threshold(
+            self.context_budget_tokens,
+            self.cfg.context.reserve_tokens,
+            self.cfg.context.auto_compact_cap_tokens,
+        ) as u64
+    }
+
+    /// Returns `true` when `context.auto_compact_cap_tokens` actively caps this model's
+    /// natural compaction window (e.g. a 1M model capped at 240k).
+    pub fn is_context_capped(&self) -> bool {
+        let cap = self.cfg.context.auto_compact_cap_tokens;
+        if cap == 0 {
+            return false;
+        }
+        let uncapped = effective_compaction_threshold(
+            self.context_budget_tokens,
+            self.cfg.context.reserve_tokens,
+            0,
+        );
+        cap < uncapped
+    }
+
+    /// Display denominator `(limit_tokens, is_capped)` for UI badges:
+    /// shows the active `auto_compact_cap_tokens` when capping a larger model window,
+    /// otherwise shows the model's full `context_budget_tokens`.
+    pub fn display_context_limit_tokens(&self) -> (u64, bool) {
+        if self.is_context_capped() {
+            (self.effective_context_limit_tokens(), true)
+        } else {
+            (self.context_budget_tokens, false)
+        }
+    }
+
     pub async fn load_session(&mut self, path: &Path) -> Result<usize> {
         let loaded = SessionTree::load(path)?;
         let msg_count = loaded.active_messages().len();
@@ -597,15 +633,21 @@ impl AgentKernel {
             // Prefer actual last-turn API prompt tokens + delta of newly appended messages over
             // coarse full-history `chars / 4` estimation to prevent premature compaction.
             let active_msgs = self.session.active_messages();
-            let compact_threshold = effective_compaction_threshold(
-                self.context_budget_tokens,
-                self.cfg.context.reserve_tokens,
-                self.cfg.context.auto_compact_cap_tokens,
-            );
+            let compact_threshold = self.effective_context_limit_tokens() as usize;
             if compact_threshold > 0
                 && self.estimate_active_context_tokens(&active_msgs) > compact_threshold
+                && let Ok(dropped) = self.compact_now(24).await
+                && dropped > 0
             {
-                let _ = self.compact_now(24).await;
+                let limit_k = compact_threshold / 1000;
+                let suffix = if self.is_context_capped() {
+                    format!("{limit_k}k cap")
+                } else {
+                    format!("{limit_k}k")
+                };
+                let _ = delta_tx.send(StreamDelta::Status(format!(
+                    "Auto-compacted {dropped} earlier messages ({suffix})"
+                )));
             }
 
             let raw_messages = self.session.active_messages();
@@ -1659,6 +1701,40 @@ mod tests {
         assert_eq!(
             effective_compaction_threshold(1_000_000, 24_576, 240_000),
             240_000
+        );
+    }
+
+    #[test]
+    fn kernel_exposes_effective_and_capped_context_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let mut cfg = HarnessConfig::default();
+        cfg.context.auto_compact_cap_tokens = 240_000;
+        let mut kernel = build_test_kernel(tmp.path(), cfg, provider);
+
+        // 1M model is actively capped at 240k
+        kernel.set_context_budget(1_048_576);
+        assert_eq!(kernel.context_budget_tokens(), 1_048_576);
+        assert_eq!(kernel.effective_context_limit_tokens(), 240_000);
+        assert!(kernel.is_context_capped());
+        assert_eq!(kernel.display_context_limit_tokens(), (240_000, true));
+
+        // 200k model is below the 240k cap: uncapped display keeps 200k while compaction uses 175k
+        kernel.set_context_budget(200_000);
+        assert_eq!(kernel.effective_context_limit_tokens(), 175_424);
+        assert!(!kernel.is_context_capped());
+        assert_eq!(kernel.display_context_limit_tokens(), (200_000, false));
+
+        // Explicit `auto_compact_cap_tokens = 0` disables capping even on 1M models
+        let provider_uncapped = Arc::new(ScriptedProvider::new(vec![]));
+        let mut cfg_uncapped = HarnessConfig::default();
+        cfg_uncapped.context.auto_compact_cap_tokens = 0;
+        let mut kernel_uncapped = build_test_kernel(tmp.path(), cfg_uncapped, provider_uncapped);
+        kernel_uncapped.set_context_budget(1_048_576);
+        assert!(!kernel_uncapped.is_context_capped());
+        assert_eq!(
+            kernel_uncapped.display_context_limit_tokens(),
+            (1_048_576, false)
         );
     }
 

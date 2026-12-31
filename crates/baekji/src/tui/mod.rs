@@ -1759,19 +1759,36 @@ fn format_tok_compact(tokens: u64) -> String {
     }
 }
 
-fn format_ctx_badge(kernel: &AgentKernel) -> (String, bool) {
-    let used = kernel.estimated_context_tokens();
-    let budget = kernel.context_budget_tokens().max(1);
-    let pct = ((used as f64 / budget as f64) * 100.0).min(100.0);
-    let warn = pct >= 75.0;
+fn format_ctx_badge_values(
+    used: u64,
+    display_limit: u64,
+    effective_limit: u64,
+    capped: bool,
+) -> (String, bool) {
+    let denom = display_limit.max(1);
+    let pct = ((used as f64 / denom as f64) * 100.0).min(100.0);
+    let eff_ratio = if effective_limit > 0 {
+        used as f64 / effective_limit as f64
+    } else {
+        0.0
+    };
+    let warn = pct >= 75.0 || eff_ratio >= 0.85;
+    let suffix = if capped { " cap" } else { "" };
     (
         format!(
-            "ctx {pct:.0}% ({}/{})",
+            "ctx {pct:.0}% ({}/{}{suffix})",
             format_tok_compact(used),
-            format_tok_compact(budget)
+            format_tok_compact(denom)
         ),
         warn,
     )
+}
+
+fn format_ctx_badge(kernel: &AgentKernel) -> (String, bool) {
+    let used = kernel.estimated_context_tokens();
+    let (display_limit, capped) = kernel.display_context_limit_tokens();
+    let effective_limit = kernel.effective_context_limit_tokens();
+    format_ctx_badge_values(used, display_limit, effective_limit, capped)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2458,6 +2475,32 @@ mod tests {
     use baekji_core::{UserQuestion, UserQuestionOption};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn formats_ctx_badge_with_active_cap_and_warning_thresholds() {
+        // Capped 1M model (effective cap = 240k): denominator & warning align with 240k cap
+        let (badge, warn) = format_ctx_badge_values(120_000, 240_000, 240_000, true);
+        assert_eq!(badge, "ctx 50% (120k/240k cap)");
+        assert!(!warn);
+
+        let (badge, warn) = format_ctx_badge_values(180_000, 240_000, 240_000, true);
+        assert_eq!(badge, "ctx 75% (180k/240k cap)");
+        assert!(warn);
+
+        // Uncapped 200k model: denominator shows 200k without `cap`, warns before 175k compaction
+        let (badge, warn) = format_ctx_badge_values(100_000, 200_000, 175_424, false);
+        assert_eq!(badge, "ctx 50% (100k/200k)");
+        assert!(!warn);
+
+        let (badge, warn) = format_ctx_badge_values(150_000, 200_000, 175_424, false);
+        assert_eq!(badge, "ctx 75% (150k/200k)");
+        assert!(warn);
+
+        // Uncapped 1M model (`auto_compact_cap_tokens = 0`)
+        let (badge, warn) = format_ctx_badge_values(500_000, 1_048_576, 943_718, false);
+        assert_eq!(badge, "ctx 48% (500k/1M)");
+        assert!(!warn);
+    }
 
     #[test]
     fn renders_split_model_and_thinking_header_and_korean_prompt_cleanly() {
