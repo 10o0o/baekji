@@ -795,6 +795,9 @@ fn sync_kernel_with_catalog(kernel: &mut AgentKernel, catalog: &ModelCatalog) {
     if let Some(ctx) = catalog.context_window_for(&m.provider, &m.model_id) {
         kernel.set_context_budget(ctx);
     }
+    if let Some(vis) = catalog.supports_vision_for(&m.provider, &m.model_id) {
+        kernel.set_supports_vision(vis);
+    }
     let supported = catalog.supported_thinking_levels(&m.provider, &m.model_id);
     if supported.is_empty() {
         kernel.set_thinking_level(None);
@@ -815,6 +818,9 @@ async fn activate_newly_connected_provider(
         if kernel.switch_model(&spec).await.is_ok() {
             kernel.set_thinking_level(first.default_thinking);
             kernel.set_context_budget(first.context_window);
+            if let Some(vis) = first.supports_vision {
+                kernel.set_supports_vision(vis);
+            }
             save_kernel_preferences(kernel);
             return format!("active model set to {spec}");
         }

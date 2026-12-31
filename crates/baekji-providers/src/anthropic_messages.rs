@@ -585,4 +585,50 @@ mod tests {
         assert_eq!(parts[1]["source"]["media_type"], "image/png");
         assert_eq!(parts[1]["source"]["data"], "CCCC");
     }
+
+    #[test]
+    fn merges_tool_result_before_custom_tool_image_in_single_user_turn() {
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall {
+                id: "call_img".into(),
+                name: "read".into(),
+                arguments: json!({"path": "render.png"}),
+                raw_input: None,
+                is_custom_grammar: false,
+            }],
+            tool_result: None,
+            custom_type: None,
+            usage: None,
+            stop_reason: Some(StopReason::ToolUse),
+            response_id: None,
+            timestamp_ms: 0,
+        };
+        let tr = Message::tool_result(baekji_protocol::ToolResultData {
+            tool_call_id: "call_img".into(),
+            tool_name: "read".into(),
+            content: "Loaded image render.png (image/png, 42 bytes)".into(),
+            is_error: false,
+            is_custom_grammar: false,
+            details: None,
+        });
+        let img = Message::custom_with_blocks(
+            "tool_image",
+            vec![
+                ContentBlock::text("[Image loaded by read: render.png (image/png)]"),
+                ContentBlock::image("image/png", "QUFB"),
+            ],
+        );
+
+        let msgs = serialize_anthropic_messages(&[assistant, tr, img]);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[1]["role"], "user");
+        let parts = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "tool_result");
+        assert_eq!(parts[0]["tool_use_id"], "call_img");
+        assert_eq!(parts[1]["type"], "text");
+        assert_eq!(parts[2]["type"], "image");
+        assert_eq!(parts[2]["source"]["data"], "QUFB");
+    }
 }

@@ -359,6 +359,12 @@ async fn main() -> Result<()> {
     ) {
         kernel.set_context_budget(ctx);
     }
+    if let Some(vis) = local_catalog.supports_vision_for(
+        &kernel.active_model().provider,
+        &kernel.active_model().model_id,
+    ) {
+        kernel.set_supports_vision(vis);
+    }
 
     if let Some(prompt_text) = &cli.prompt {
         let cancel = CancellationToken::new();

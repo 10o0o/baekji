@@ -29,6 +29,8 @@ pub struct CatalogModel {
     pub thinking_levels: Vec<ThinkingLevel>,
     #[serde(default)]
     pub default_thinking: Option<ThinkingLevel>,
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
 }
 
 impl CatalogModel {
@@ -152,6 +154,11 @@ impl ModelCatalog {
     pub fn context_window_for(&self, provider: &str, model_id: &str) -> Option<u64> {
         self.find_model(provider, model_id)
             .map(|m| m.context_window)
+    }
+
+    pub fn supports_vision_for(&self, provider: &str, model_id: &str) -> Option<bool> {
+        self.find_model(provider, model_id)
+            .and_then(|m| m.supports_vision)
     }
 
     /// Orders providers with connected ones first so `/model` highlights usable providers immediately.
@@ -488,6 +495,7 @@ fn load_optional_codex_cache() -> Vec<CatalogModel> {
             output_cost_per_1m: None,
             thinking_levels: levels,
             default_thinking,
+            supports_vision: None,
         });
     }
     out
@@ -534,6 +542,13 @@ async fn fetch_models_dev(client: &reqwest::Client) -> Result<Vec<CatalogModel>>
             let input_c = cost.and_then(|c| c.get("input")).and_then(Value::as_f64);
             let output_c = cost.and_then(|c| c.get("output")).and_then(Value::as_f64);
 
+            let supports_vision = info
+                .get("modalities")
+                .and_then(|m| m.get("input"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("image")))
+                .or_else(|| info.get("attachment").and_then(Value::as_bool));
+
             let thinking_levels = infer_thinking_levels(dst_prov, mid, reasoning_flag);
             let default_thinking = pick_default_thinking(dst_prov, &thinking_levels);
             entries.push(CatalogModel {
@@ -544,6 +559,7 @@ async fn fetch_models_dev(client: &reqwest::Client) -> Result<Vec<CatalogModel>>
                 output_cost_per_1m: output_c,
                 thinking_levels,
                 default_thinking,
+                supports_vision,
             });
         }
         entries.sort_by(|a, b| a.model_id.cmp(&b.model_id));
@@ -590,6 +606,7 @@ async fn fetch_openai_compat_models(
             output_cost_per_1m: None,
             thinking_levels,
             default_thinking,
+            supports_vision: None,
         });
     }
     out.sort_by(|a, b| a.model_id.cmp(&b.model_id));
@@ -1054,6 +1071,7 @@ fn mk(
         output_cost_per_1m: out_c,
         thinking_levels: levels.to_vec(),
         default_thinking: def,
+        supports_vision: None,
     }
 }
 
@@ -1124,6 +1142,7 @@ mod tests {
             output_cost_per_1m: Some(0.48),
             thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::High],
             default_thinking: Some(ThinkingLevel::High),
+            supports_vision: Some(true),
         }];
         let cat = ModelCatalog::assemble(remote, 123, Vec::new(), BTreeMap::new(), false);
         let m = cat

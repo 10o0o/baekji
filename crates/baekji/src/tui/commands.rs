@@ -293,6 +293,9 @@ pub async fn handle_slash_command(
                         if let Some(ctx) = catalog.context_window_for(&m.provider, &m.model_id) {
                             kernel.set_context_budget(ctx);
                         }
+                        if let Some(vis) = catalog.supports_vision_for(&m.provider, &m.model_id) {
+                            kernel.set_supports_vision(vis);
+                        }
                         let key = kernel.active_model().canonical_key();
                         let th_label = kernel
                             .active_model()

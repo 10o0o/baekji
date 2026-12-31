@@ -116,9 +116,13 @@ impl Message {
     }
 
     pub fn custom(custom_type: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::custom_with_blocks(custom_type, vec![ContentBlock::text(text)])
+    }
+
+    pub fn custom_with_blocks(custom_type: impl Into<String>, content: Vec<ContentBlock>) -> Self {
         Self {
             role: Role::Custom,
-            content: vec![ContentBlock::text(text)],
+            content,
             tool_result: None,
             custom_type: Some(custom_type.into()),
             usage: None,

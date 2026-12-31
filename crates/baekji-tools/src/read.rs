@@ -9,6 +9,32 @@ use xxhash_rust::xxh32::xxh32;
 
 const DEFAULT_READ_MAX_BYTES: usize = 50 * 1024;
 const HEADER_SNIFF_BYTES: usize = 4100;
+pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadOutcome {
+    Text(String),
+    Image {
+        path: String,
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Detects supported raster image MIME types strictly by magic bytes (PNG, JPEG, GIF, WEBP).
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReadOptions {
@@ -218,6 +244,27 @@ pub fn execute_read(
     opts: &ReadOptions,
     cache: Option<&mut ReadCache>,
 ) -> Result<String> {
+    match execute_read_outcome(raw_path, offset, limit, hashline_override, opts, cache)? {
+        ReadOutcome::Text(text) => Ok(text),
+        ReadOutcome::Image {
+            path,
+            media_type,
+            bytes,
+        } => Ok(format!(
+            "Loaded image {path} ({media_type}, {} bytes)",
+            bytes.len()
+        )),
+    }
+}
+
+pub fn execute_read_outcome(
+    raw_path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    hashline_override: Option<bool>,
+    opts: &ReadOptions,
+    cache: Option<&mut ReadCache>,
+) -> Result<ReadOutcome> {
     if raw_path.trim().is_empty() {
         bail!("path cannot be empty");
     }
@@ -247,11 +294,40 @@ pub fn execute_read(
             })
             .collect();
         entries.sort();
-        return Ok(format!(
+        return Ok(ReadOutcome::Text(format!(
             "Directory {raw_path} ({} entries shown):\n{}",
             entries.len(),
             entries.join("\n")
-        ));
+        )));
+    }
+
+    let mut header = vec![0u8; HEADER_SNIFF_BYTES.min(meta.len() as usize)];
+    if !header.is_empty() {
+        let mut f = File::open(&full_path)?;
+        let n = f.read(&mut header)?;
+        header.truncate(n);
+    }
+
+    if let Some(media_type) = sniff_image_mime(&header) {
+        if meta.len() > MAX_IMAGE_BYTES {
+            return Ok(ReadOutcome::Text(format!(
+                "[Image file {raw_path} ({media_type}, {} bytes) exceeds 5MB limit. Resize or crop via bash before reading.]",
+                meta.len()
+            )));
+        }
+        let bytes = fs::read(&full_path)
+            .with_context(|| format!("failed to read image bytes from {raw_path}"))?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Ok(ReadOutcome::Text(format!(
+                "[Image file {raw_path} ({media_type}, {} bytes) exceeds 5MB limit. Resize or crop via bash before reading.]",
+                bytes.len()
+            )));
+        }
+        return Ok(ReadOutcome::Image {
+            path: raw_path.to_string(),
+            media_type: media_type.to_string(),
+            bytes,
+        });
     }
 
     let start_line = offset.unwrap_or(1).max(1);
@@ -279,9 +355,9 @@ pub fn execute_read(
         {
             if prev.seen_count == 1 {
                 prev.seen_count = 2;
-                return Ok(format!(
+                return Ok(ReadOutcome::Text(format!(
                     "[{raw_path} (offset={start_line}, limit={line_limit}) unchanged since earlier read in this session ({size} bytes already in context). Call read with the exact same range one more time if you truly need the full text again.]"
-                ));
+                )));
             }
             prev.seen_count = 1;
         } else {
@@ -297,17 +373,11 @@ pub fn execute_read(
         }
     }
 
-    let mut header = vec![0u8; HEADER_SNIFF_BYTES.min(meta.len() as usize)];
-    if !header.is_empty() {
-        let mut f = File::open(&full_path)?;
-        let n = f.read(&mut header)?;
-        header.truncate(n);
-    }
     if is_likely_binary(&header) {
-        return Ok(format!(
+        return Ok(ReadOutcome::Text(format!(
             "[Binary file {raw_path} ({} bytes) omitted from text read. Inspect metadata via bash if needed.]",
             meta.len()
-        ));
+        )));
     }
 
     let raw_text = fs::read_to_string(&full_path)
@@ -324,11 +394,11 @@ pub fn execute_read(
 
     if lines[start_idx].len() > opts.max_bytes {
         let preview: String = lines[start_idx].chars().take(220).collect();
-        return Ok(format!(
+        return Ok(ReadOutcome::Text(format!(
             "[{raw_path}: line {start_line} alone is {} bytes (exceeds {} byte cap; likely minified). Preview: {preview}... Use bash (head -c / jq / rg) to inspect.]",
             lines[start_idx].len(),
             opts.max_bytes
-        ));
+        )));
     }
 
     let target_end = (start_idx + line_limit).min(lines.len());
@@ -375,7 +445,7 @@ pub fn execute_read(
             ));
         }
     }
-    Ok(out)
+    Ok(ReadOutcome::Text(out))
 }
 
 #[cfg(test)]
@@ -411,5 +481,72 @@ mod tests {
         let third =
             execute_read("big.rs", Some(1), Some(10), None, &opts, Some(&mut cache)).unwrap();
         assert!(third.contains("1\tlet x1 = 1;"));
+    }
+
+    #[test]
+    fn reads_valid_images_and_enforces_security_and_size_caps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png_bytes = [
+            0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        let jpeg_bytes = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00";
+        let webp_bytes = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+
+        fs::write(tmp.path().join("shot.png"), png_bytes).unwrap();
+        fs::write(tmp.path().join("photo.jpg"), jpeg_bytes).unwrap();
+        fs::write(tmp.path().join("anim.gif"), gif_bytes).unwrap();
+        fs::write(tmp.path().join("pic.webp"), webp_bytes).unwrap();
+        fs::write(
+            tmp.path().join("blob.bin"),
+            [0x7Fu8, b'E', b'L', b'F', 0x00],
+        )
+        .unwrap();
+        fs::write(tmp.path().join(".env"), png_bytes).unwrap();
+
+        let big_png = tmp.path().join("huge.png");
+        let mut huge = png_bytes.to_vec();
+        huge.resize((MAX_IMAGE_BYTES as usize) + 1, 0u8);
+        fs::write(&big_png, huge).unwrap();
+
+        let opts = ReadOptions {
+            cwd: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        for (file, expected_mime) in [
+            ("shot.png", "image/png"),
+            ("photo.jpg", "image/jpeg"),
+            ("anim.gif", "image/gif"),
+            ("pic.webp", "image/webp"),
+        ] {
+            match execute_read_outcome(file, None, None, None, &opts, None).unwrap() {
+                ReadOutcome::Image {
+                    path,
+                    media_type,
+                    bytes,
+                } => {
+                    assert_eq!(path, file);
+                    assert_eq!(media_type, expected_mime);
+                    assert!(!bytes.is_empty());
+                }
+                other => panic!("expected image for {file}, got {other:?}"),
+            }
+        }
+
+        // Non-image binary still returns text omission
+        match execute_read_outcome("blob.bin", None, None, None, &opts, None).unwrap() {
+            ReadOutcome::Text(s) => assert!(s.contains("[Binary file blob.bin")),
+            other => panic!("expected text omission, got {other:?}"),
+        }
+
+        // Oversized image returns graceful cap message instead of OOM/error
+        match execute_read_outcome("huge.png", None, None, None, &opts, None).unwrap() {
+            ReadOutcome::Text(s) => assert!(s.contains("exceeds 5MB limit")),
+            other => panic!("expected size cap notice, got {other:?}"),
+        }
+
+        // Secret file guard still blocks `.env` even when contents have PNG magic bytes
+        assert!(execute_read_outcome(".env", None, None, None, &opts, None).is_err());
     }
 }

@@ -6,10 +6,11 @@ use crate::question::{UserQuestionRequest, format_answers_for_tool_result, parse
 use anyhow::{Context, Result};
 use baekji_protocol::{HarnessConfig, JsonStreamEvent, StreamDelta, ToolCall, ToolResultData};
 use baekji_tools::{
-    BashOptions, BashSandboxMode, GrepParams, ReadCache, ReadOptions, detect_sandbox_backend,
-    execute_apply_patch, execute_grep, execute_read, is_verifiable_code_path,
-    looks_like_sandbox_denial, run_lean_bash,
+    BashOptions, BashSandboxMode, GrepParams, ReadCache, ReadOptions, ReadOutcome,
+    detect_sandbox_backend, execute_apply_patch, execute_grep, execute_read_outcome,
+    is_verifiable_code_path, looks_like_sandbox_denial, run_lean_bash,
 };
+use base64::Engine as _;
 use futures::future::join_all;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -17,6 +18,19 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone)]
+pub(crate) struct AttachedToolImage {
+    pub path: String,
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ToolExecOutput {
+    pub result: ToolResultData,
+    pub attached_image: Option<AttachedToolImage>,
+}
 
 struct BgLaunchInfo {
     bg_id: u64,
@@ -36,7 +50,8 @@ impl AgentKernel {
         calls: &[ToolCall],
         delta_tx: &mpsc::UnboundedSender<StreamDelta>,
         json_tx: Option<&mpsc::UnboundedSender<JsonStreamEvent>>,
-    ) -> Vec<ToolResultData> {
+    ) -> Vec<ToolExecOutput> {
+        let supports_vision = self.supports_vision();
         let futs = calls.iter().map(|tc| {
             let cwd = self.cwd.clone();
             let cfg = self.cfg.clone();
@@ -60,14 +75,23 @@ impl AgentKernel {
                         args: tc_clone.arguments.clone(),
                     });
                 }
-                let res = match tc_clone.name.as_str() {
-                    "read" => run_read_tool(&tc_clone, &cwd, &cfg, &read_cache).await,
-                    "grep" => run_grep_tool(&tc_clone, &cwd, &cfg).await,
-                    _ => Err(anyhow::anyhow!("unexpected tool in readonly batch")),
-                };
-                let tr = match res {
-                    Ok(text) => ok_tool_result(&tc_clone, text, None),
-                    Err(e) => err_tool_result(&tc_clone, e.to_string()),
+                let (tr, attached_image) = match tc_clone.name.as_str() {
+                    "read" => {
+                        match run_read_tool(&tc_clone, &cwd, &cfg, &read_cache, supports_vision)
+                            .await
+                        {
+                            Ok((text, img)) => (ok_tool_result(&tc_clone, text, None), img),
+                            Err(e) => (err_tool_result(&tc_clone, e.to_string()), None),
+                        }
+                    }
+                    "grep" => match run_grep_tool(&tc_clone, &cwd, &cfg).await {
+                        Ok(text) => (ok_tool_result(&tc_clone, text, None), None),
+                        Err(e) => (err_tool_result(&tc_clone, e.to_string()), None),
+                    },
+                    _ => (
+                        err_tool_result(&tc_clone, "unexpected tool in readonly batch".into()),
+                        None,
+                    ),
                 };
                 let (end_summary, preview) = summarize_tool_end(&tc_clone, &tr);
                 let _ = dtx.send(StreamDelta::ToolExecEnd {
@@ -89,7 +113,10 @@ impl AgentKernel {
                         }),
                     });
                 }
-                tr
+                ToolExecOutput {
+                    result: tr,
+                    attached_image,
+                }
             }
         });
         join_all(futs).await
@@ -101,7 +128,7 @@ impl AgentKernel {
         delta_tx: &mpsc::UnboundedSender<StreamDelta>,
         json_tx: Option<&mpsc::UnboundedSender<JsonStreamEvent>>,
         cancel: CancellationToken,
-    ) -> ToolResultData {
+    ) -> ToolExecOutput {
         let started = Instant::now();
         let (arg_summary, arg_detail) = summarize_tool_start(tc);
         let _ = delta_tx.send(StreamDelta::ToolExecStart {
@@ -204,8 +231,8 @@ impl AgentKernel {
             }
         };
 
-        let tr = match pre {
-            PreCheckOutcome::Blocked(reason) => err_tool_result(tc, reason),
+        let (tr, attached_image) = match pre {
+            PreCheckOutcome::Blocked(reason) => (err_tool_result(tc, reason), None),
             PreCheckOutcome::RunTool {
                 sandbox,
                 allow_escalation,
@@ -216,22 +243,30 @@ impl AgentKernel {
                     .await
                 {
                     let _ = delta_tx.send(StreamDelta::Status(block_reason.clone()));
-                    err_tool_result(tc, block_reason)
+                    (err_tool_result(tc, block_reason), None)
                 } else {
                     match tc.name.as_str() {
-                        "read" => {
-                            match run_read_tool(tc, &self.cwd, &self.cfg, &self.read_cache).await {
-                                Ok(text) => ok_tool_result(tc, text, None),
-                                Err(e) => err_tool_result(tc, e.to_string()),
-                            }
-                        }
-                        "grep" => match run_grep_tool(tc, &self.cwd, &self.cfg).await {
-                            Ok(text) => ok_tool_result(tc, text, None),
-                            Err(e) => err_tool_result(tc, e.to_string()),
+                        "read" => match run_read_tool(
+                            tc,
+                            &self.cwd,
+                            &self.cfg,
+                            &self.read_cache,
+                            self.supports_vision(),
+                        )
+                        .await
+                        {
+                            Ok((text, img)) => (ok_tool_result(tc, text, None), img),
+                            Err(e) => (err_tool_result(tc, e.to_string()), None),
                         },
-                        "apply_patch" => self.run_apply_patch_tool(tc, delta_tx, cancel).await,
-                        "ask_user" => self.run_ask_user_tool(tc, cancel).await,
-                        "bash" => {
+                        "grep" => match run_grep_tool(tc, &self.cwd, &self.cfg).await {
+                            Ok(text) => (ok_tool_result(tc, text, None), None),
+                            Err(e) => (err_tool_result(tc, e.to_string()), None),
+                        },
+                        "apply_patch" => {
+                            (self.run_apply_patch_tool(tc, delta_tx, cancel).await, None)
+                        }
+                        "ask_user" => (self.run_ask_user_tool(tc, cancel).await, None),
+                        "bash" => (
                             self.run_bash_tool(
                                 tc,
                                 sandbox,
@@ -240,9 +275,10 @@ impl AgentKernel {
                                 delta_tx,
                                 cancel,
                             )
-                            .await
-                        }
-                        other => err_tool_result(tc, format!("Unknown tool '{other}'")),
+                            .await,
+                            None,
+                        ),
+                        other => (err_tool_result(tc, format!("Unknown tool '{other}'")), None),
                     }
                 }
             }
@@ -268,7 +304,10 @@ impl AgentKernel {
                 }),
             });
         }
-        tr
+        ToolExecOutput {
+            result: tr,
+            attached_image,
+        }
     }
 
     async fn run_apply_patch_tool(
@@ -561,7 +600,8 @@ async fn run_read_tool(
     cwd: &Path,
     cfg: &HarnessConfig,
     read_cache: &Arc<Mutex<ReadCache>>,
-) -> Result<String> {
+    supports_vision: bool,
+) -> Result<(String, Option<AttachedToolImage>)> {
     let raw_path = tc
         .arguments
         .get("path")
@@ -588,7 +628,34 @@ async fn run_read_tool(
         allow_env_templates: cfg.sandbox.allow_env_templates.clone(),
     };
     let mut cache = read_cache.lock().await;
-    execute_read(raw_path, offset, limit, hashline, &opts, Some(&mut cache))
+    match execute_read_outcome(raw_path, offset, limit, hashline, &opts, Some(&mut cache))? {
+        ReadOutcome::Text(text) => Ok((text, None)),
+        ReadOutcome::Image {
+            path,
+            media_type,
+            bytes,
+        } => {
+            if !supports_vision {
+                return Ok((
+                    format!(
+                        "[Image file {path} ({media_type}, {} bytes) cannot be viewed because the active model does not support vision input. Inspect metadata via bash if needed.]",
+                        bytes.len()
+                    ),
+                    None,
+                ));
+            }
+            let summary = format!("Loaded image {path} ({media_type}, {} bytes)", bytes.len());
+            let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Ok((
+                summary,
+                Some(AttachedToolImage {
+                    path,
+                    media_type,
+                    data_base64,
+                }),
+            ))
+        }
+    }
 }
 
 async fn run_grep_tool(tc: &ToolCall, cwd: &Path, cfg: &HarnessConfig) -> Result<String> {
@@ -758,6 +825,9 @@ fn summarize_tool_end(tc: &ToolCall, tr: &ToolResultData) -> (String, Vec<String
     }
     match tc.name.as_str() {
         "read" => {
+            if tr.content.starts_with("Loaded image ") {
+                return (truncate_single_line(&tr.content, 96), Vec::new());
+            }
             let lines = tr.content.lines().count();
             let bytes = tr.content.len();
             let preview: Vec<String> = tr

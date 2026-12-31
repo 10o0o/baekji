@@ -1,7 +1,7 @@
 use crate::approval::{ApprovalGate, ApprovalRequest, PermissionRules};
 use crate::async_bash::{AsyncBashManager, CompletedBgJob};
 use crate::checkpoint::CheckpointStack;
-use crate::compaction::{estimate_messages_tokens, plan_compaction};
+use crate::compaction::{estimate_messages_tokens, plan_compaction, strip_images_for_text_only};
 use crate::hooks::HookRunner;
 use crate::prompt::build_system_prompt;
 use crate::question::{UserQuestionRequest, ask_user_tool_definition};
@@ -17,8 +17,8 @@ use baekji_providers::{
     SubscriptionRouter, TurnRequest,
 };
 use baekji_tools::{
-    ReadCache, RepoMapCache, apply_landlock_if_enabled, assert_readable_target,
-    unified_tool_definitions,
+    MAX_IMAGE_BYTES, ReadCache, RepoMapCache, apply_landlock_if_enabled, assert_readable_target,
+    sniff_image_mime, unified_tool_definitions,
 };
 use base64::Engine as _;
 use serde_json::json;
@@ -95,6 +95,7 @@ pub struct AgentKernel {
     pub(crate) telemetry: KernelTelemetry,
     max_steps: usize,
     provider_configured: bool,
+    supports_vision: bool,
     context_budget_tokens: u64,
     last_api_context_tokens: u64,
     last_api_msg_count: usize,
@@ -194,6 +195,9 @@ impl AgentKernel {
         let approval_gate = ApprovalGate::new(cfg.sandbox.approval_mode).with_workspace_rules(&cwd);
         let hook_runner = HookRunner::new(cfg.hooks.clone());
 
+        let supports_vision =
+            infer_model_supports_vision(&active_model.provider, &active_model.model_id);
+
         Ok(Self {
             cwd,
             cfg,
@@ -217,6 +221,7 @@ impl AgentKernel {
             telemetry: KernelTelemetry::default(),
             max_steps: 200,
             provider_configured: true,
+            supports_vision,
             context_budget_tokens: 180_000,
             last_api_context_tokens: 0,
             last_api_msg_count: 0,
@@ -385,6 +390,14 @@ impl AgentKernel {
         }
     }
 
+    pub fn set_supports_vision(&mut self, supports: bool) {
+        self.supports_vision = supports;
+    }
+
+    pub fn supports_vision(&self) -> bool {
+        self.supports_vision
+    }
+
     fn estimate_active_context_tokens(&self, active_msgs: &[Message]) -> usize {
         if self.last_api_context_tokens > 0 && active_msgs.len() >= self.last_api_msg_count {
             let delta = estimate_messages_tokens(&active_msgs[self.last_api_msg_count..]);
@@ -422,6 +435,8 @@ impl AgentKernel {
         self.provider = next_provider;
         self.active_model = next;
         self.provider_configured = true;
+        self.supports_vision =
+            infer_model_supports_vision(&self.active_model.provider, &self.active_model.model_id);
         self.system_prompt = build_system_prompt(
             &self.cwd,
             &self.active_model,
@@ -589,8 +604,13 @@ impl AgentKernel {
                 let _ = self.compact_now(24).await;
             }
 
-            let req_messages = self.session.active_messages();
-            let sent_msg_count = req_messages.len();
+            let raw_messages = self.session.active_messages();
+            let sent_msg_count = raw_messages.len();
+            let req_messages = if self.supports_vision {
+                raw_messages
+            } else {
+                strip_images_for_text_only(&raw_messages)
+            };
             let req = TurnRequest {
                 session_id: self.session.session_id(),
                 model_id: self.active_model.model_id.clone(),
@@ -682,16 +702,23 @@ impl AgentKernel {
 
             // Execute tool calls: batch pure read-only (`read`/`grep`) calls concurrently via `join_all`,
             // while running mutating (`apply_patch`/`bash`) calls sequentially for deterministic ordering.
+            // Always append all `Role::ToolResult` messages for the turn first, then inject any
+            // `read`-loaded image blocks in a single `Role::Custom` message immediately after.
             let all_readonly = tool_calls
                 .iter()
                 .all(|tc| tc.name == "read" || tc.name == "grep");
 
+            let mut pending_images = Vec::new();
             if all_readonly && tool_calls.len() > 1 {
-                let results = self
+                let outputs = self
                     .execute_readonly_batch(&tool_calls, &delta_tx, json_tx.as_ref())
                     .await;
-                for tr in results {
-                    self.session.append_message(Message::tool_result(tr))?;
+                for out in outputs {
+                    if let Some(img) = out.attached_image {
+                        pending_images.push(img);
+                    }
+                    self.session
+                        .append_message(Message::tool_result(out.result))?;
                 }
             } else {
                 for tc in &tool_calls {
@@ -699,11 +726,28 @@ impl AgentKernel {
                         last_stop = StopReason::Aborted;
                         break;
                     }
-                    let tr = self
+                    let out = self
                         .execute_single_tool(tc, &delta_tx, json_tx.as_ref(), cancel.clone())
                         .await;
-                    self.session.append_message(Message::tool_result(tr))?;
+                    if let Some(img) = out.attached_image {
+                        pending_images.push(img);
+                    }
+                    self.session
+                        .append_message(Message::tool_result(out.result))?;
                 }
+            }
+
+            if !pending_images.is_empty() {
+                let mut blocks = Vec::with_capacity(pending_images.len() * 2);
+                for img in pending_images {
+                    blocks.push(ContentBlock::text(format!(
+                        "[Image loaded by read: {} ({})]",
+                        img.path, img.media_type
+                    )));
+                    blocks.push(ContentBlock::image(img.media_type, img.data_base64));
+                }
+                self.session
+                    .append_message(Message::custom_with_blocks("tool_image", blocks))?;
             }
         }
 
@@ -783,9 +827,17 @@ impl AgentKernel {
                             self.provider.close().await;
                             self.provider = next_prov;
                             self.active_model = next_model.clone();
+                            self.supports_vision = infer_model_supports_vision(
+                                &self.active_model.provider,
+                                &self.active_model.model_id,
+                            );
                             self.telemetry.quota_fallbacks += 1;
                             effective_req.model_id = next_model.model_id;
                             effective_req.thinking = next_model.thinking;
+                            if !self.supports_vision {
+                                effective_req.messages =
+                                    strip_images_for_text_only(&effective_req.messages);
+                            }
                             continue;
                         }
                     }
@@ -1014,6 +1066,27 @@ fn split_optional_line_range(s: &str) -> (&str, Option<(usize, usize)>) {
     (s, None)
 }
 
+/// Conservative heuristic for whether a model supports vision image input when no explicit
+/// catalog capability flag is supplied. Known text-only coding/reasoning models return `false`.
+pub fn infer_model_supports_vision(_provider: &str, model_id: &str) -> bool {
+    let m = model_id.to_ascii_lowercase();
+    let known_text_only = [
+        "deepseek-r1",
+        "deepseek-v3",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "qwen2.5-coder",
+        "o1-mini",
+        "o3-mini",
+        "gpt-3.5",
+        "codestral",
+        "devstral",
+        "llama-3.1",
+        "llama-3.3",
+    ];
+    !known_text_only.iter().any(|pat| m.contains(pat))
+}
+
 fn has_image_extension(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".png")
@@ -1021,20 +1094,6 @@ fn has_image_extension(path: &str) -> bool {
         || lower.ends_with(".jpeg")
         || lower.ends_with(".webp")
         || lower.ends_with(".gif")
-}
-
-fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        Some("image/png")
-    } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
 }
 
 /// Extracts up to 4 valid image attachments from `@path.png` mentions or drag-and-drop paths
@@ -1046,7 +1105,6 @@ fn extract_attached_images(
     allow_env_templates: &[String],
 ) -> (Vec<ContentBlock>, Vec<String>) {
     const MAX_IMAGES: usize = 4;
-    const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
     let mut blocks = Vec::new();
     let mut names = Vec::new();
@@ -1907,6 +1965,131 @@ mod tests {
         assert_eq!(
             kernel.tools.iter().filter(|t| t.name == "ask_user").count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn read_tool_injects_image_after_all_tool_results_and_respects_text_only_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png_bytes = [
+            0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        std::fs::write(tmp.path().join("chart.png"), png_bytes).unwrap();
+        std::fs::write(tmp.path().join("notes.txt"), "hello world\n").unwrap();
+
+        // Turn 1: batch readonly read of both an image and a text file
+        let turn1 = mk_turn(
+            vec![
+                ContentBlock::ToolCall {
+                    id: "c_img".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "chart.png" }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                },
+                ContentBlock::ToolCall {
+                    id: "c_txt".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "notes.txt" }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                },
+            ],
+            StopReason::ToolUse,
+        );
+        let turn2 = mk_turn(vec![ContentBlock::text("saw chart")], StopReason::Stop);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(turn1), Ok(turn2)]));
+        let mut kernel = build_test_kernel(tmp.path(), HarnessConfig::default(), provider.clone());
+        assert!(kernel.supports_vision());
+
+        let (dtx, _drx) = mpsc::unbounded_channel();
+        let rep = kernel
+            .run_prompt("check chart.png", dtx, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(rep.final_text, "saw chart");
+
+        // Verify the messages sent on turn 2:
+        // [User, Assistant(2 ToolCalls), ToolResult(c_img), ToolResult(c_txt), Custom("tool_image", [Text, Image])]
+        let seen = provider.seen_requests.lock().await;
+        assert_eq!(seen.len(), 2);
+        let req2_msgs = &seen[1];
+        assert_eq!(req2_msgs.len(), 5);
+        assert_eq!(req2_msgs[2].role, baekji_protocol::Role::ToolResult);
+        assert_eq!(
+            req2_msgs[2].tool_result.as_ref().unwrap().content,
+            "Loaded image chart.png (image/png, 12 bytes)"
+        );
+        assert_eq!(req2_msgs[3].role, baekji_protocol::Role::ToolResult);
+        assert!(
+            req2_msgs[3]
+                .tool_result
+                .as_ref()
+                .unwrap()
+                .content
+                .contains("hello world")
+        );
+        assert_eq!(req2_msgs[4].role, baekji_protocol::Role::Custom);
+        assert_eq!(req2_msgs[4].custom_type.as_deref(), Some("tool_image"));
+        assert!(req2_msgs[4].content.iter().any(
+            |b| matches!(b, ContentBlock::Image { media_type, .. } if media_type == "image/png")
+        ));
+        drop(seen);
+
+        // Now verify text-only model: never sends raw ContentBlock::Image even when prior turn had one,
+        // and new read(chart.png) returns a safe text fallback without injecting an image block.
+        let turn3 = mk_turn(
+            vec![ContentBlock::ToolCall {
+                id: "c_img2".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "chart.png" }),
+                raw_input: None,
+                is_custom_grammar: false,
+            }],
+            StopReason::ToolUse,
+        );
+        let turn4 = mk_turn(vec![ContentBlock::text("fallback ok")], StopReason::Stop);
+        provider.turns.lock().await.push_back(Ok(turn3));
+        provider.turns.lock().await.push_back(Ok(turn4));
+        kernel.set_supports_vision(false);
+
+        let (dtx2, _drx2) = mpsc::unbounded_channel();
+        let rep2 = kernel
+            .run_prompt(
+                "check again on text-only",
+                dtx2,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep2.final_text, "fallback ok");
+
+        let seen = provider.seen_requests.lock().await;
+        assert_eq!(seen.len(), 4);
+        for req_msgs in &seen[2..4] {
+            let any_img = req_msgs
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .any(|b| matches!(b, ContentBlock::Image { .. }));
+            assert!(
+                !any_img,
+                "text-only model must never receive raw Image blocks"
+            );
+        }
+        let last_tr = seen[3]
+            .iter()
+            .rev()
+            .find(|m| m.role == baekji_protocol::Role::ToolResult)
+            .unwrap();
+        assert!(
+            last_tr
+                .tool_result
+                .as_ref()
+                .unwrap()
+                .content
+                .contains("does not support vision input")
         );
     }
 }

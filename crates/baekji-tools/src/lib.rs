@@ -20,7 +20,10 @@ pub use guard::{
     check_destructive_command, is_readonly_shadow_test_command, is_test_or_verify_command,
     is_verifiable_code_path,
 };
-pub use read::{ReadCache, ReadOptions, compute_line_hash, execute_read};
+pub use read::{
+    MAX_IMAGE_BYTES, ReadCache, ReadOptions, ReadOutcome, compute_line_hash, execute_read,
+    execute_read_outcome, sniff_image_mime,
+};
 pub use repo_map::RepoMapCache;
 pub use sandbox::{
     BashSandboxMode, SandboxBackend, build_bash_command, detect_sandbox_backend,
@@ -52,7 +55,7 @@ pub fn unified_tool_definitions(
     vec![
         ToolDef {
             name: "read".to_string(),
-            description: "Read file lines with bounded offset/limit windowing, large-file symbol outline, and optional Hashline anchors.".to_string(),
+            description: "Read text file lines (bounded offset/limit, symbol outline, optional Hashline anchors) or inspect image files (PNG/JPEG/GIF/WEBP, <=5MB).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

@@ -1,10 +1,18 @@
-use baekji_protocol::{Message, Role};
+use baekji_protocol::{ContentBlock, Message, Role};
+
+const ESTIMATED_IMAGE_TOKEN_CHARS: usize = 6_400; // ~1,600 tokens per image block
+const MAX_KEPT_TOOL_IMAGES_ON_COMPACT: usize = 2;
 
 /// Rough 4-chars-per-token estimator used for proactive compaction budgeting.
 pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
     let mut chars = 0usize;
     for m in messages {
         chars += m.plain_text().len();
+        for b in &m.content {
+            if matches!(b, ContentBlock::Image { .. }) {
+                chars += ESTIMATED_IMAGE_TOKEN_CHARS;
+            }
+        }
         for tc in m.tool_calls() {
             chars += tc.name.len() + tc.arguments.to_string().len();
         }
@@ -13,6 +21,59 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
         }
     }
     chars / 4 + messages.len() * 12
+}
+
+/// Strips raw image blocks from messages when the active model does not support vision input,
+/// replacing each image with a short text placeholder so wire serialization never triggers HTTP 400.
+pub fn strip_images_for_text_only(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|msg| {
+            let has_image = msg
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image { .. }));
+            if !has_image {
+                return msg.clone();
+            }
+            let mut cloned = msg.clone();
+            cloned.content = msg
+                .content
+                .iter()
+                .map(|b| match b {
+                    ContentBlock::Image { media_type, .. } => ContentBlock::text(format!(
+                        "[Image omitted ({media_type}): active model does not support vision input]"
+                    )),
+                    other => other.clone(),
+                })
+                .collect();
+            cloned
+        })
+        .collect()
+}
+
+/// Retains at most `max_recent_images` `ContentBlock::Image` blocks across `tool_image` custom
+/// messages inside the compacted tail, replacing older ones with a tiny text stub so base64 image
+/// payloads do not accumulate indefinitely.
+fn prune_older_tool_images(messages: &mut [Message], max_recent_images: usize) {
+    let mut seen_tool_images = 0usize;
+    for msg in messages.iter_mut().rev() {
+        if msg.role != Role::Custom || msg.custom_type.as_deref() != Some("tool_image") {
+            continue;
+        }
+        for block in msg.content.iter_mut().rev() {
+            if let ContentBlock::Image { media_type, .. } = block {
+                if seen_tool_images < max_recent_images {
+                    seen_tool_images += 1;
+                } else {
+                    let mt = media_type.clone();
+                    *block = ContentBlock::text(format!(
+                        "[Earlier read image ({mt}) omitted after compaction]"
+                    ));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +145,8 @@ pub fn plan_compaction(messages: &[Message], keep_recent: usize) -> CompactionPl
     };
 
     let dropped = &messages[..split_idx];
-    let kept_messages = messages[split_idx..].to_vec();
+    let mut kept_messages = messages[split_idx..].to_vec();
+    prune_older_tool_images(&mut kept_messages, MAX_KEPT_TOOL_IMAGES_ON_COMPACT);
 
     let mut preserved_users = Vec::new();
     let mut prior_digests = Vec::new();
@@ -320,5 +382,68 @@ mod tests {
         assert_eq!(plan.kept_messages.len(), 3);
         assert_eq!(plan.kept_messages[0].role, Role::User);
         assert_eq!(plan.kept_messages[0].plain_text(), "second user prompt");
+    }
+
+    #[test]
+    fn prunes_older_tool_images_on_compaction_and_strips_for_text_only_models() {
+        let mut msgs = vec![Message::user("inspect images")];
+        for i in 0..4 {
+            let cid = format!("r{i}");
+            msgs.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: cid.clone(),
+                    name: "read".into(),
+                    arguments: json!({ "path": format!("img{i}.png") }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                tool_result: None,
+                custom_type: None,
+                usage: None,
+                stop_reason: None,
+                response_id: None,
+                timestamp_ms: 0,
+            });
+            msgs.push(mk_tool_result(
+                &cid,
+                "Loaded image img.png (image/png, 16 bytes)",
+            ));
+            msgs.push(Message::custom_with_blocks(
+                "tool_image",
+                vec![
+                    ContentBlock::text(format!("[Image loaded by read: img{i}.png (image/png)]")),
+                    ContentBlock::image("image/png", format!("DATA{i}")),
+                ],
+            ));
+        }
+
+        // Token estimate accounts for raw image blocks (~1,600 tok each)
+        assert!(estimate_messages_tokens(&msgs) >= 6_000);
+
+        // Compaction keeps at most 2 recent tool_image blocks intact in kept_messages
+        let plan = plan_compaction(&msgs, 9);
+        assert!(plan.dropped_count > 0);
+        let kept_img_count = plan
+            .kept_messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| matches!(b, ContentBlock::Image { .. }))
+            .count();
+        assert_eq!(kept_img_count, 2);
+
+        // Text-only fallback strips every image block cleanly
+        let stripped = strip_images_for_text_only(&msgs);
+        let remaining = stripped
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| matches!(b, ContentBlock::Image { .. }))
+            .count();
+        assert_eq!(remaining, 0);
+        assert!(
+            stripped
+                .iter()
+                .any(|m| m.plain_text().contains("does not support vision input"))
+        );
     }
 }

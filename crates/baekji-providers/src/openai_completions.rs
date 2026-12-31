@@ -432,6 +432,51 @@ mod tests {
     }
 
     #[test]
+    fn serializes_tool_result_followed_by_custom_tool_image_cleanly() {
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall {
+                id: "call_img".into(),
+                name: "read".into(),
+                arguments: json!({"path": "render.png"}),
+                raw_input: None,
+                is_custom_grammar: false,
+            }],
+            tool_result: None,
+            custom_type: None,
+            usage: None,
+            stop_reason: Some(StopReason::ToolUse),
+            response_id: None,
+            timestamp_ms: 0,
+        };
+        let tr = Message::tool_result(baekji_protocol::ToolResultData {
+            tool_call_id: "call_img".into(),
+            tool_name: "read".into(),
+            content: "Loaded image render.png (image/png, 42 bytes)".into(),
+            is_error: false,
+            is_custom_grammar: false,
+            details: None,
+        });
+        let img = Message::custom_with_blocks(
+            "tool_image",
+            vec![
+                ContentBlock::text("[Image loaded by read: render.png (image/png)]"),
+                ContentBlock::image("image/png", "QUFB"),
+            ],
+        );
+
+        let msgs = serialize_completions_messages("sys", &[assistant, tr, img], true);
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "call_img");
+        assert_eq!(msgs[3]["role"], "user");
+        let parts = msgs[3]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,QUFB");
+    }
+
+    #[test]
     fn sets_deepseek_thinking_and_reasoning_effort_levels() {
         let prov =
             OpenAiCompletionsProvider::new("opencode-go", "https://example.invalid", "k", true);

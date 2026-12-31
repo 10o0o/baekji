@@ -459,4 +459,49 @@ mod tests {
         assert_eq!(content[1]["type"], "input_image");
         assert_eq!(content[1]["image_url"], "data:image/png;base64,AAAA");
     }
+
+    #[test]
+    fn serializes_tool_result_followed_by_custom_tool_image_cleanly() {
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall {
+                id: "call_img".into(),
+                name: "read".into(),
+                arguments: json!({"path": "render.png"}),
+                raw_input: None,
+                is_custom_grammar: false,
+            }],
+            tool_result: None,
+            custom_type: None,
+            usage: None,
+            stop_reason: Some(StopReason::ToolUse),
+            response_id: None,
+            timestamp_ms: 0,
+        };
+        let tr = Message::tool_result(baekji_protocol::ToolResultData {
+            tool_call_id: "call_img".into(),
+            tool_name: "read".into(),
+            content: "Loaded image render.png (image/png, 42 bytes)".into(),
+            is_error: false,
+            is_custom_grammar: false,
+            details: None,
+        });
+        let img = Message::custom_with_blocks(
+            "tool_image",
+            vec![
+                ContentBlock::text("[Image loaded by read: render.png (image/png)]"),
+                ContentBlock::image("image/png", "QUFB"),
+            ],
+        );
+
+        let items = serialize_responses_input("sys", &[assistant, tr, img]);
+        assert_eq!(items[1]["type"], "function_call");
+        assert_eq!(items[2]["type"], "function_call_output");
+        assert_eq!(items[2]["call_id"], "call_img");
+        assert_eq!(items[3]["role"], "user");
+        let content = items[3]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[1]["image_url"], "data:image/png;base64,QUFB");
+    }
 }
