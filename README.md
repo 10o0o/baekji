@@ -14,6 +14,8 @@
 
 ![baekji interactive TUI demo](https://raw.githubusercontent.com/10o0o/baekji/main/docs/assets/demo.gif)
 
+*Unedited 1x real-time recording (`opencode-go/deepseek-v4.1-flash#high` — 19.3s, 4 steps, 78% cached, $0.0021).*
+
 ---
 
 ## Quick Start

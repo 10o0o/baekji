@@ -14,6 +14,8 @@
 
 ![baekji 대화형 TUI 데모](docs/assets/demo.gif)
 
+*무편집 1배속 실제 실행 녹화 (`opencode-go/deepseek-v4.1-flash#high` — 19.3초, 4스텝, 78% 캐시, $0.0021).*
+
 ---
 
 ## 빠른 시작
