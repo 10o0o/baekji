@@ -20,6 +20,7 @@ context:
   enable_hashline_read: false
   enable_fatal_syntax_check: true
   reserve_tokens: 24576
+  auto_compact_cap_tokens: 240000
 peak_routing:
   enabled: false
   timezone: "Asia/Seoul"

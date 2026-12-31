@@ -639,11 +639,12 @@ impl AgentKernel {
             let compact_threshold = effective_compaction_threshold(
                 self.context_budget_tokens,
                 self.cfg.context.reserve_tokens,
+                self.cfg.context.auto_compact_cap_tokens,
             );
             if compact_threshold > 0
                 && self.estimate_active_context_tokens(&active_msgs) > compact_threshold
             {
-                let _ = self.compact_now(12).await;
+                let _ = self.compact_now(24).await;
             }
 
             let req_messages = self.session.active_messages();
@@ -1238,10 +1239,19 @@ fn split_shell_like_tokens(s: &str) -> Vec<String> {
     out
 }
 
-fn effective_compaction_threshold(budget: u64, reserve_tokens: usize) -> usize {
+fn effective_compaction_threshold(
+    budget: u64,
+    reserve_tokens: usize,
+    auto_compact_cap_tokens: usize,
+) -> usize {
     let by_reserve = (budget as usize).saturating_sub(reserve_tokens);
     let by_pct = ((budget as f64) * 0.90) as usize;
-    by_reserve.min(by_pct)
+    let base = by_reserve.min(by_pct);
+    if auto_compact_cap_tokens > 0 {
+        base.min(auto_compact_cap_tokens)
+    } else {
+        base
+    }
 }
 
 #[cfg(test)]
@@ -1648,14 +1658,33 @@ mod tests {
 
     #[test]
     fn effective_compaction_threshold_balances_reserve_and_ninety_percent() {
-        // Small/medium window: reserve (24,576) is tighter than 10%
-        assert_eq!(effective_compaction_threshold(200_000, 24_576), 175_424);
-        // 272k Codex window: 90% = 244,800 < 272,000 - 24,576 = 247,424
-        assert_eq!(effective_compaction_threshold(272_000, 24_576), 244_800);
-        // 500k Codex window: 90% = 450,000
-        assert_eq!(effective_compaction_threshold(500_000, 24_576), 450_000);
-        // 1M DeepSeek window: 90% = 900,000
-        assert_eq!(effective_compaction_threshold(1_000_000, 24_576), 900_000);
+        // Unlimited (`auto_compact_cap_tokens = 0`): reserve vs 90% budget
+        assert_eq!(effective_compaction_threshold(200_000, 24_576, 0), 175_424);
+        assert_eq!(effective_compaction_threshold(272_000, 24_576, 0), 244_800);
+        assert_eq!(effective_compaction_threshold(500_000, 24_576, 0), 450_000);
+        assert_eq!(
+            effective_compaction_threshold(1_000_000, 24_576, 0),
+            900_000
+        );
+
+        // Default 240k cap prevents 300k+ latency bloat on 500k/1M windows while preserving
+        // tighter reserve thresholds on <=200k windows.
+        assert_eq!(
+            effective_compaction_threshold(200_000, 24_576, 240_000),
+            175_424
+        );
+        assert_eq!(
+            effective_compaction_threshold(272_000, 24_576, 240_000),
+            240_000
+        );
+        assert_eq!(
+            effective_compaction_threshold(500_000, 24_576, 240_000),
+            240_000
+        );
+        assert_eq!(
+            effective_compaction_threshold(1_000_000, 24_576, 240_000),
+            240_000
+        );
     }
 
     fn build_test_kernel(

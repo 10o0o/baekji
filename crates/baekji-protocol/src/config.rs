@@ -203,6 +203,8 @@ pub struct ContextConfig {
     pub enable_fatal_syntax_check: bool,
     #[serde(default = "default_reserve_tokens")]
     pub reserve_tokens: usize,
+    #[serde(default = "default_auto_compact_cap_tokens")]
+    pub auto_compact_cap_tokens: usize,
 }
 
 impl Default for ContextConfig {
@@ -215,6 +217,7 @@ impl Default for ContextConfig {
             enable_hashline_read: false,
             enable_fatal_syntax_check: true,
             reserve_tokens: default_reserve_tokens(),
+            auto_compact_cap_tokens: default_auto_compact_cap_tokens(),
         }
     }
 }
@@ -635,6 +638,9 @@ fn default_repo_map_max_entries() -> usize {
 fn default_reserve_tokens() -> usize {
     24_576
 }
+fn default_auto_compact_cap_tokens() -> usize {
+    240_000
+}
 fn default_timezone() -> String {
     "Asia/Seoul".to_string()
 }
@@ -706,6 +712,16 @@ mod tests {
         let h = HarnessConfig::load(root.join("examples/harness.yaml")).unwrap();
         assert_eq!(h.schema_version, 1);
         assert_eq!(h.async_bash.detach_floor_ms, 15_000);
+        assert_eq!(h.context.auto_compact_cap_tokens, 240_000);
+        // Backwards compatibility: older YAML omitting `auto_compact_cap_tokens` defaults to 240_000;
+        // explicit `0` disables the cap.
+        let legacy: HarnessConfig =
+            serde_yaml::from_str("schema_version: 1\ncontext:\n  reserve_tokens: 16384\n").unwrap();
+        assert_eq!(legacy.context.auto_compact_cap_tokens, 240_000);
+        let unlimited: HarnessConfig =
+            serde_yaml::from_str("schema_version: 1\ncontext:\n  auto_compact_cap_tokens: 0\n")
+                .unwrap();
+        assert_eq!(unlimited.context.auto_compact_cap_tokens, 0);
         let p = ProfilesConfig::load(root.join("examples/profiles.yaml")).unwrap();
         assert!(p.profiles.contains_key("default"));
         assert!(p.profiles.contains_key("multi"));
