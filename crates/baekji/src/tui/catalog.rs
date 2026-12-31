@@ -3,7 +3,7 @@ use baekji_protocol::{CatalogConfig, ThinkingLevel};
 use baekji_providers::AuthStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,7 +45,14 @@ impl CatalogModel {
                 parts.push(format!("${i:.2}/${o:.2}"));
             }
         }
-        if self.context_window >= 1000 {
+        if self.context_window >= 1_000_000 {
+            let m = self.context_window as f64 / 1_000_000.0;
+            if (m - m.round()).abs() < 0.06 {
+                parts.push(format!("{}M ctx", m.round() as u64));
+            } else {
+                parts.push(format!("{m:.1}M ctx"));
+            }
+        } else if self.context_window >= 1000 {
             parts.push(format!("{}k ctx", self.context_window / 1000));
         }
         if self.thinking_levels.is_empty() {
@@ -278,10 +285,10 @@ impl ModelCatalog {
             });
         }
 
-        let mut models = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut models: Vec<CatalogModel> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
 
-        let mut add_if_allowed = |mut m: CatalogModel| {
+        let mut upsert_if_allowed = |mut m: CatalogModel, overwrite_metadata: bool| {
             if !include_local && m.provider.starts_with("local") {
                 return;
             }
@@ -294,7 +301,23 @@ impl ModelCatalog {
             m.default_thinking =
                 reconcile_default_thinking(&m.provider, m.default_thinking, &resolved_levels);
             m.thinking_levels = resolved_levels;
-            if seen.insert(key) {
+            if let Some(&idx) = seen.get(&key) {
+                if overwrite_metadata {
+                    // Preserve curated display order while preferring fresh remote/disk metadata
+                    // (actual context_window and pricing) over stale built-in fallbacks.
+                    if m.context_window >= 8_000 {
+                        models[idx].context_window = m.context_window;
+                    }
+                    if m.input_cost_per_1m.is_some() {
+                        models[idx].input_cost_per_1m = m.input_cost_per_1m;
+                    }
+                    if m.output_cost_per_1m.is_some() {
+                        models[idx].output_cost_per_1m = m.output_cost_per_1m;
+                    }
+                }
+            } else {
+                let idx = models.len();
+                seen.insert(key, idx);
                 models.push(m);
             }
         };
@@ -302,17 +325,18 @@ impl ModelCatalog {
         // 1. Optional Codex local cache (for freshest ChatGPT Codex slugs & exact effort levels)
         let codex_local = load_optional_codex_cache();
         for m in codex_local {
-            add_if_allowed(m);
+            upsert_if_allowed(m, false);
         }
 
         // 2. Built-in curated models (ensures 0-config works offline & puts daily drivers at top)
         for m in builtin_models(include_local) {
-            add_if_allowed(m);
+            upsert_if_allowed(m, false);
         }
 
-        // 3. Self-managed disk/remote catalog (`~/.cache/agent-harness/models_cache.json`)
+        // 3. Self-managed disk/remote catalog (`~/.cache/baekji/models_cache.json`) —
+        //    always refreshes context_window & pricing on already-listed built-in models.
         for m in cached_remote {
-            add_if_allowed(m);
+            upsert_if_allowed(m, true);
         }
 
         Self {
@@ -827,7 +851,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "opencode-go",
             "deepseek-v4.1-flash",
-            180_000,
+            1_000_000,
             Some(0.15),
             Some(0.60),
             &flash_levels,
@@ -882,7 +906,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "vercel",
             "deepseek/deepseek-v4.1-flash-1214",
-            180_000,
+            1_048_576,
             Some(0.25),
             Some(1.00),
             &flash_levels,
@@ -891,7 +915,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "vercel",
             "deepseek/deepseek-v4.1-flash",
-            180_000,
+            1_048_576,
             Some(0.30),
             Some(1.20),
             &flash_levels,
@@ -1062,5 +1086,25 @@ mod tests {
 
         let non_r = cat.supported_thinking_levels("openrouter", "openai/gpt-4o-mini");
         assert!(non_r.is_empty());
+    }
+
+    #[test]
+    fn remote_cache_overrides_builtin_context_window_and_pricing() {
+        let remote = vec![CatalogModel {
+            provider: "opencode-go".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            context_window: 1_048_576,
+            input_cost_per_1m: Some(0.12),
+            output_cost_per_1m: Some(0.48),
+            thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::High],
+            default_thinking: Some(ThinkingLevel::High),
+        }];
+        let cat = ModelCatalog::assemble(remote, 123, Vec::new(), BTreeMap::new(), false);
+        let m = cat
+            .find_model("opencode-go", "deepseek-v4.1-flash")
+            .expect("deepseek entry present");
+        assert_eq!(m.context_window, 1_048_576);
+        assert_eq!(m.input_cost_per_1m, Some(0.12));
+        assert!(m.format_note().contains("1M ctx"));
     }
 }

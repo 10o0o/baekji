@@ -1450,13 +1450,30 @@ fn push_welcome_card(
     transcript.push_lines(lines);
 }
 
+fn format_tok_compact(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.06 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else {
+        format!("{}k", tokens / 1000)
+    }
+}
+
 fn format_ctx_badge(kernel: &AgentKernel) -> (String, bool) {
     let used = kernel.estimated_context_tokens();
     let budget = kernel.context_budget_tokens().max(1);
     let pct = ((used as f64 / budget as f64) * 100.0).min(100.0);
     let warn = pct >= 75.0;
     (
-        format!("ctx {pct:.0}% ({}k/{}k)", used / 1000, budget / 1000),
+        format!(
+            "ctx {pct:.0}% ({}/{})",
+            format_tok_compact(used),
+            format_tok_compact(budget)
+        ),
         warn,
     )
 }

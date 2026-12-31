@@ -546,9 +546,9 @@ impl AgentKernel {
 
             // Proactive compaction guard when history exceeds context window reserve.
             let active_msgs = self.session.active_messages();
-            if estimate_messages_tokens(&active_msgs)
-                > 180_000usize.saturating_sub(self.cfg.context.reserve_tokens)
-            {
+            let compact_threshold = (self.context_budget_tokens as usize)
+                .saturating_sub(self.cfg.context.reserve_tokens);
+            if compact_threshold > 0 && estimate_messages_tokens(&active_msgs) > compact_threshold {
                 let _ = self.compact_now(12).await;
             }
 
