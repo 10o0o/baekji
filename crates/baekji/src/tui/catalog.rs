@@ -324,7 +324,9 @@ impl ModelCatalog {
 
         // 1. Optional Codex local cache (for freshest ChatGPT Codex slugs & exact effort levels)
         let codex_local = load_optional_codex_cache();
+        let mut codex_local_keys = std::collections::HashSet::new();
         for m in codex_local {
+            codex_local_keys.insert(m.canonical_key());
             upsert_if_allowed(m, false);
         }
 
@@ -335,8 +337,32 @@ impl ModelCatalog {
 
         // 3. Self-managed disk/remote catalog (`~/.cache/baekji/models_cache.json`) —
         //    always refreshes context_window & pricing on already-listed built-in models.
+        //    For hosts without local `~/.codex/models_cache.json`, also propagate matching
+        //    `openai/<slug>` specs onto `openai-codex/<slug>`.
+        let mut openai_remote_specs: HashMap<String, (u64, Option<f64>, Option<f64>)> =
+            HashMap::new();
         for m in cached_remote {
+            if m.provider == "openai" && m.context_window >= 8_000 {
+                openai_remote_specs.insert(
+                    m.model_id.clone(),
+                    (m.context_window, m.input_cost_per_1m, m.output_cost_per_1m),
+                );
+            }
             upsert_if_allowed(m, true);
+        }
+        for m in &mut models {
+            if m.provider == "openai-codex"
+                && !codex_local_keys.contains(&m.canonical_key())
+                && let Some(&(ctx, in_c, out_c)) = openai_remote_specs.get(&m.model_id)
+            {
+                m.context_window = ctx;
+                if in_c.is_some() {
+                    m.input_cost_per_1m = in_c;
+                }
+                if out_c.is_some() {
+                    m.output_cost_per_1m = out_c;
+                }
+            }
         }
 
         Self {
@@ -769,7 +795,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-6.3-astra",
-            200_000,
+            272_000,
             Some(8.0),
             Some(40.0),
             &codex_levels,
@@ -778,7 +804,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-6.2-astra",
-            200_000,
+            272_000,
             Some(3.0),
             Some(15.0),
             &codex_levels,
@@ -787,7 +813,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-6.2-sol",
-            200_000,
+            500_000,
             Some(2.0),
             Some(10.0),
             &codex_levels,
@@ -796,7 +822,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-6.1-terra",
-            200_000,
+            500_000,
             None,
             None,
             &codex_levels,
@@ -805,7 +831,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-6.1-sol",
-            200_000,
+            500_000,
             None,
             None,
             &codex_levels,
@@ -814,7 +840,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-6-astra",
-            200_000,
+            272_000,
             None,
             None,
             &codex_levels,
@@ -823,7 +849,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-6-sol",
-            200_000,
+            272_000,
             None,
             None,
             &codex_levels,
@@ -832,7 +858,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-6-luna",
-            200_000,
+            272_000,
             Some(0.10),
             Some(0.50),
             &codex_levels,
@@ -841,7 +867,7 @@ fn builtin_models(include_local: bool) -> Vec<CatalogModel> {
         mk(
             "openai-codex",
             "gpt-5.6-luna",
-            200_000,
+            272_000,
             None,
             None,
             &codex_levels,
@@ -1106,5 +1132,11 @@ mod tests {
         assert_eq!(m.context_window, 1_048_576);
         assert_eq!(m.input_cost_per_1m, Some(0.12));
         assert!(m.format_note().contains("1M ctx"));
+
+        // Built-in openai-codex fallback matches official 272k / 500k specs
+        let astra = cat.find_model("openai-codex", "gpt-6.3-astra").unwrap();
+        assert_eq!(astra.context_window, 272_000);
+        let sol = cat.find_model("openai-codex", "gpt-6.2-sol").unwrap();
+        assert_eq!(sol.context_window, 500_000);
     }
 }

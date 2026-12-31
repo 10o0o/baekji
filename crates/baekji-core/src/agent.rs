@@ -544,10 +544,13 @@ impl AgentKernel {
             self.ingest_completed_bg_jobs(&delta_tx, json_tx.as_ref())
                 .await?;
 
-            // Proactive compaction guard when history exceeds context window reserve.
+            // Proactive compaction guard when history exceeds effective safety window
+            // (`min(budget - reserve_tokens, budget * 90%)`, matching Codex effective-window practice).
             let active_msgs = self.session.active_messages();
-            let compact_threshold = (self.context_budget_tokens as usize)
-                .saturating_sub(self.cfg.context.reserve_tokens);
+            let compact_threshold = effective_compaction_threshold(
+                self.context_budget_tokens,
+                self.cfg.context.reserve_tokens,
+            );
             if compact_threshold > 0 && estimate_messages_tokens(&active_msgs) > compact_threshold {
                 let _ = self.compact_now(12).await;
             }
@@ -1137,6 +1140,12 @@ fn split_shell_like_tokens(s: &str) -> Vec<String> {
     out
 }
 
+fn effective_compaction_threshold(budget: u64, reserve_tokens: usize) -> usize {
+    let by_reserve = (budget as usize).saturating_sub(reserve_tokens);
+    let by_pct = ((budget as f64) * 0.90) as usize;
+    by_reserve.min(by_pct)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1523,5 +1532,17 @@ mod tests {
             }
             other => panic!("expected Image block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn effective_compaction_threshold_balances_reserve_and_ninety_percent() {
+        // Small/medium window: reserve (24,576) is tighter than 10%
+        assert_eq!(effective_compaction_threshold(200_000, 24_576), 175_424);
+        // 272k Codex window: 90% = 244,800 < 272,000 - 24,576 = 247,424
+        assert_eq!(effective_compaction_threshold(272_000, 24_576), 244_800);
+        // 500k Codex window: 90% = 450,000
+        assert_eq!(effective_compaction_threshold(500_000, 24_576), 450_000);
+        // 1M DeepSeek window: 90% = 900,000
+        assert_eq!(effective_compaction_threshold(1_000_000, 24_576), 900_000);
     }
 }
