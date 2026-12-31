@@ -119,18 +119,20 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 
 ![Cost vs Solve-Rate Pareto Frontier](https://raw.githubusercontent.com/10o0o/baekji/main/docs/assets/pareto-efficiency.svg)
 
-#### GPT-6.2 Sol (medium reasoning): baekji vs. Stock Codex CLI 0.180.0
+#### GPT-6.2 Sol and GPT-6.3 Astra: baekji vs. Stock Codex CLI 0.180.0
 
 | Suite | Tasks (Runs) | baekji Pass | Codex CLI Pass | Peak Context Delta | Cost Delta | Notes |
 | :--- | :---: | :---: | :---: | ---: | ---: | :--- |
-| Hard-9 Discriminating (Senior-SWE, TB-2.0, FeatureBench) | 9 (18) | 5/9 (55.6%) | 5/9 (55.6%) | **-42.2%** | **-36.1%** | -50.2% cost on common passes |
-| Fullstack 3-Layer Checks | 4 (8) | 4/4 (100%) | 4/4 (100%) | **-53.7%** | **-28.6%** | -7.0% wall-clock, -26.7% steps |
-| Rust Target Validation (FFI, `unsafe`, lifetimes) | 3 (6) | 3/3 (100%) | 3/3 (100%) | **-56.3%** | **-23.0%** | 56x lower fixed overhead |
-| L1 Behavioral Micro-Evals (k=1, serial) | 6 (12) | 6/6 (100%) | 6/6 (100%) | **-86.5%** | **-62.2%** | -26.7% wall-clock (95.7s vs 130.7s) |
+| Hard-9 Discriminating (GPT-6.2 Sol, medium) | 9 (18) | 5/9 (55.6%) | 5/9 (55.6%) | **-42.2%** | **-36.1%** | -50.2% cost on common passes |
+| Fullstack 3-Layer Checks (GPT-6.2 Sol, medium) | 4 (8) | 4/4 (100%) | 4/4 (100%) | **-53.7%** | **-28.6%** | -7.0% wall-clock, -26.7% steps |
+| Rust Target Validation (GPT-6.2 Sol, medium) | 3 (6) | 3/3 (100%) | 3/3 (100%) | **-56.3%** | **-23.0%** | 56x lower fixed overhead |
+| L1 Behavioral Micro-Evals (GPT-6.2 Sol, k=1 serial) | 6 (12) | 6/6 (100%) | 6/6 (100%) | **-86.5%** | **-62.2%** | -26.7% wall-clock (95.7s vs 130.7s) |
 | L3 3-Turn Evolving Session (`--session` vs `codex exec resume`) | 3 turns (6) | 3/3 (100%) | 3/3 (100%) | **-51.6%** | **-11.0%** | 24.2k vs 50.0k T3 peak ($0.231 vs $0.259)* |
-| Extreme 3-Task Subset (turborepo, gitea, torch-pp) | 3 (6) | 1/3 (33.3%) | 1/3 (33.3%) | **-36.2%** | **-32.5%** | Exact tie on all sub-tests (1/3, 2/7, PASS); -58.2% cost on torch-pp |
+| Extreme 3-Task Subset (GPT-6.2 Sol, medium) | 3 (6) | 1/3 (33.3%) | 1/3 (33.3%) | **-36.2%** | **-32.5%** | Exact tie on all sub-tests (1/3, 2/7, PASS); -58.2% cost on torch-pp |
+| GPT-6.3 Astra Hard-4 Rescue and Neutral xarray (medium, high) | 4 + 1 (18) | Medium 0/4; neutral 18/18 | Medium 0/4; neutral 18/18 | **-37.9% to -40.0%** | **-27.9% to -38.9%** | Symmetric runs only; steps -19.3% to -32.7% |
+| GPT-6.3 Astra Extreme Long-Horizon (max, 25m) | 1 (2) | 0/1 (2/4) | 0/1 (2/4) | **-54.8%** | **-49.8%** | 32k–35k reasoning tok, $5.09 vs $10.13, 82.4k vs 182.4k peak, 65 vs 132 steps (-50.8%) |
 
-*\*`codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total.*
+*\*`codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total. GPT-6.3 Astra rows include strictly symmetric wire-effort runs only.*
 
 #### DeepSeek V4.1 Flash (high reasoning): baekji 0.0.4 vs. Official `@deepseek-ai/dsh` 0.4.0-rc.2
 
