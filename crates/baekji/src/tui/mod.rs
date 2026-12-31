@@ -830,7 +830,7 @@ fn cycle_thinking_level(kernel: &mut AgentKernel, catalog: &ModelCatalog) -> Str
     format!("Thinking -> {}", next.as_str())
 }
 
-fn sync_kernel_with_catalog(kernel: &mut AgentKernel, catalog: &ModelCatalog) {
+pub(crate) fn sync_kernel_with_catalog(kernel: &mut AgentKernel, catalog: &ModelCatalog) {
     let m = kernel.active_model().clone();
     if let Some(ctx) = catalog.context_window_for(&m.provider, &m.model_id) {
         kernel.set_context_budget(ctx);
@@ -841,9 +841,7 @@ fn sync_kernel_with_catalog(kernel: &mut AgentKernel, catalog: &ModelCatalog) {
     let supported = catalog.supported_thinking_levels(&m.provider, &m.model_id);
     if supported.is_empty() {
         kernel.set_thinking_level(None);
-    } else if let Some(cur) = m.thinking
-        && !supported.contains(&cur)
-    {
+    } else if m.thinking.is_none() || m.thinking.is_some_and(|cur| !supported.contains(&cur)) {
         kernel.set_thinking_level(catalog.default_thinking_for(&m.provider, &m.model_id));
     }
 }

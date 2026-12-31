@@ -253,15 +253,23 @@ fn compute_resume_completion(
         .filter(|s| {
             query.is_empty()
                 || s.short_id.to_ascii_lowercase().contains(&query)
+                || s.model.to_ascii_lowercase().contains(&query)
                 || s.preview.to_ascii_lowercase().contains(&query)
         })
         .take(10)
-        .map(|s| CompletionItem {
-            label: format!("{} ({}m)", s.short_id, s.message_count),
-            description: format!("{} · {}", s.created_label, s.preview),
-            replacement: s.short_id.clone(),
-            auto_submit_on_enter: true,
-            is_active: false,
+        .map(|s| {
+            let model_part = if s.model.is_empty() {
+                String::new()
+            } else {
+                format!("{} · ", s.model)
+            };
+            CompletionItem {
+                label: format!("{} ({}m)", s.short_id, s.message_count),
+                description: format!("{}{} · {}", model_part, s.created_label, s.preview),
+                replacement: s.short_id.clone(),
+                auto_submit_on_enter: true,
+                is_active: false,
+            }
         })
         .collect();
     if items.is_empty() {

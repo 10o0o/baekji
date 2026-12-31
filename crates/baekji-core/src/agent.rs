@@ -72,6 +72,13 @@ pub struct KernelRunReport {
     pub telemetry: KernelTelemetry,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumedSessionInfo {
+    pub message_count: usize,
+    pub restored_model: Option<ModelRef>,
+    pub model_restore_warning: Option<String>,
+}
+
 pub struct AgentKernel {
     pub(crate) cwd: PathBuf,
     pub(crate) cfg: HarnessConfig,
@@ -385,7 +392,12 @@ impl AgentKernel {
     }
 
     pub fn set_thinking_level(&mut self, level: Option<ThinkingLevel>) {
-        self.active_model.thinking = level;
+        if self.active_model.thinking != level {
+            self.active_model.thinking = level;
+            let _ = self
+                .session
+                .append_model_change(self.active_model.display_with_thinking());
+        }
     }
 
     pub fn set_context_budget(&mut self, tokens: u64) {
@@ -456,16 +468,77 @@ impl AgentKernel {
         }
     }
 
-    pub async fn load_session(&mut self, path: &Path) -> Result<usize> {
+    pub async fn load_session(&mut self, path: &Path) -> Result<ResumedSessionInfo> {
         let loaded = SessionTree::load(path)?;
         let msg_count = loaded.active_messages().len();
-        self.session = loaded;
+        let saved_spec = loaded.active_model_spec();
+
+        self.async_bash.kill_all().await;
         self.read_cache.lock().await.clear();
         self.cache_meter.reset();
         self.last_api_context_tokens = 0;
         self.last_api_msg_count = 0;
         self.verify_state = VerifyState::default();
-        Ok(msg_count)
+        self.telemetry = KernelTelemetry::default();
+        self.checkpoints = CheckpointStack::default();
+        self.approval_gate.clear_session_approvals();
+
+        let mut restored_model = None;
+        let mut model_restore_warning = None;
+        if let Some(spec) = saved_spec {
+            match ModelRef::parse(&spec) {
+                Ok(target) => {
+                    if target == self.active_model {
+                        restored_model = Some(target);
+                    } else if target.provider == self.active_model.provider
+                        && target.model_id == self.active_model.model_id
+                    {
+                        self.active_model.thinking = target.thinking;
+                        restored_model = Some(self.active_model.clone());
+                    } else {
+                        match self.router.build_native_provider(&target) {
+                            Ok(next_provider) => {
+                                self.provider.close().await;
+                                self.provider = next_provider;
+                                self.active_model = target.clone();
+                                self.provider_configured = true;
+                                self.supports_vision = infer_model_supports_vision(
+                                    &self.active_model.provider,
+                                    &self.active_model.model_id,
+                                );
+                                self.system_prompt = build_system_prompt(
+                                    &self.cwd,
+                                    &self.active_model,
+                                    &self.cfg,
+                                    &mut self.repo_map_cache,
+                                );
+                                restored_model = Some(target);
+                            }
+                            Err(e) => {
+                                model_restore_warning = Some(format!(
+                                    "session used '{}', kept '{}' ({e})",
+                                    target.display_with_thinking(),
+                                    self.active_model.display_with_thinking()
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    model_restore_warning = Some(format!(
+                        "invalid saved model '{spec}', kept '{}' ({e})",
+                        self.active_model.display_with_thinking()
+                    ));
+                }
+            }
+        }
+
+        self.session = loaded;
+        Ok(ResumedSessionInfo {
+            message_count: msg_count,
+            restored_model,
+            model_restore_warning,
+        })
     }
 
     /// Starts a fresh session at `next_session_path` (leaving the previous `.jsonl` intact for
@@ -475,7 +548,7 @@ impl AgentKernel {
         let next_session = SessionTree::create(
             next_session_path,
             &self.cwd.to_string_lossy(),
-            &self.active_model.canonical_key(),
+            &self.active_model.display_with_thinking(),
         )?;
         self.provider.close().await;
         self.async_bash.kill_all().await;
@@ -514,6 +587,9 @@ impl AgentKernel {
             &self.cfg,
             &mut self.repo_map_cache,
         );
+        let _ = self
+            .session
+            .append_model_change(self.active_model.display_with_thinking());
         Ok(())
     }
 
@@ -1810,6 +1886,82 @@ mod tests {
         let preserved = SessionTree::load(&old_path).unwrap();
         assert_eq!(preserved.session_id(), old_id);
         assert_eq!(preserved.active_messages().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn load_session_restores_provider_model_and_thinking_with_graceful_fallback() {
+        use baekji_protocol::{AuthHeader, AuthScheme, ProviderSpec, ReasoningStyle, WireProtocol};
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = HarnessConfig::default();
+        cfg.providers.insert(
+            "coralbricks".into(),
+            ProviderSpec {
+                wire: WireProtocol::OpenaiCompletions,
+                base_url: "https://inference.coralbricks.ai/v1".into(),
+                label: Some("CoralBricks".into()),
+                auth: AuthScheme::None,
+                auth_header: AuthHeader::Auto,
+                api_key_env: None,
+                extra_headers: BTreeMap::new(),
+                models_dev_id: None,
+                models: Vec::new(),
+                reasoning_style: ReasoningStyle::Standard,
+            },
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let mut kernel = build_test_kernel(tmp.path(), cfg, provider);
+
+        // Create a saved session that switched to coralbricks/deepseek-v4.1-flash-fast#max
+        let saved_path = tmp.path().join("saved-coral.jsonl");
+        let mut saved_tree = SessionTree::create(
+            &saved_path,
+            &tmp.path().to_string_lossy(),
+            "openai/gpt-6.2-sol#low",
+        )
+        .unwrap();
+        saved_tree
+            .append_message(Message::user("saved prompt"))
+            .unwrap();
+        saved_tree
+            .append_model_change("coralbricks/deepseek-v4.1-flash-fast#max")
+            .unwrap();
+
+        let info = kernel.load_session(&saved_path).await.unwrap();
+        assert_eq!(info.message_count, 1);
+        assert!(info.model_restore_warning.is_none());
+        assert_eq!(
+            kernel.active_model().display_with_thinking(),
+            "coralbricks/deepseek-v4.1-flash-fast#max"
+        );
+
+        // Session referencing a removed/unconfigured provider falls back gracefully with warning
+        let missing_path = tmp.path().join("saved-missing.jsonl");
+        let mut missing_tree = SessionTree::create(
+            &missing_path,
+            &tmp.path().to_string_lossy(),
+            "removed-provider/some-model#high",
+        )
+        .unwrap();
+        missing_tree
+            .append_message(Message::user("still readable"))
+            .unwrap();
+
+        let fallback = kernel.load_session(&missing_path).await.unwrap();
+        assert_eq!(fallback.message_count, 1);
+        assert!(fallback.restored_model.is_none());
+        assert!(
+            fallback
+                .model_restore_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("removed-provider/some-model#high"))
+        );
+        // Keeps the currently working model intact
+        assert_eq!(
+            kernel.active_model().display_with_thinking(),
+            "coralbricks/deepseek-v4.1-flash-fast#max"
+        );
     }
 
     fn build_test_kernel(

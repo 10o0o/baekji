@@ -12,6 +12,7 @@ use std::time::SystemTime;
 pub struct SessionSummary {
     pub path: PathBuf,
     pub short_id: String,
+    pub model: String,
     pub created_label: String,
     pub cwd: String,
     pub message_count: usize,
@@ -118,6 +119,7 @@ fn inspect_session_file(path: &Path, modified: SystemTime) -> Option<SessionSumm
         .to_string();
     let mut created_label = String::new();
     let mut cwd = String::new();
+    let mut model = String::new();
     let mut message_count = 0usize;
     let mut preview = String::new();
 
@@ -133,11 +135,19 @@ fn inspect_session_file(path: &Path, modified: SystemTime) -> Option<SessionSumm
             SessionEntryKind::Header(h) => {
                 short_id = h.session_id.chars().take(8).collect();
                 cwd = h.cwd;
+                if !h.model.trim().is_empty() {
+                    model = h.model.trim().to_string();
+                }
                 created_label = h
                     .created_at
                     .get(..16)
                     .unwrap_or(&h.created_at)
                     .replace('T', " ");
+            }
+            SessionEntryKind::ModelChange { model: m } => {
+                if !m.trim().is_empty() {
+                    model = m.trim().to_string();
+                }
             }
             SessionEntryKind::Message { message } => {
                 if matches!(message.role, Role::User | Role::Assistant) {
@@ -173,6 +183,7 @@ fn inspect_session_file(path: &Path, modified: SystemTime) -> Option<SessionSumm
     Some(SessionSummary {
         path: path.to_path_buf(),
         short_id,
+        model,
         created_label,
         cwd,
         message_count,

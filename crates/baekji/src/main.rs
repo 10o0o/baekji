@@ -3,8 +3,8 @@ mod tui;
 use anyhow::{Context, Result};
 use baekji_core::AgentKernel;
 use baekji_protocol::{
-    ApprovalMode, EvalStreamEvent, HarnessConfig, HooksConfig, JsonStreamEvent, ProfilesConfig,
-    StreamDelta, TransportMode, UserPreferences,
+    ApprovalMode, EvalStreamEvent, HarnessConfig, HooksConfig, JsonStreamEvent, ModelRef,
+    ProfilesConfig, SessionTree, StreamDelta, TransportMode, UserPreferences,
 };
 use baekji_providers::{AuthStore, OpenAiPkceClient, ProviderRegistry, SubscriptionRouter};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -282,12 +282,6 @@ async fn main() -> Result<()> {
         profiles_cfg.clone(),
         auth_store.clone(),
     ));
-    let route = router.resolve_initial_route(
-        cli.profile.as_deref(),
-        cli.model.as_deref().or(persisted_model_override.as_deref()),
-        cli.frontier,
-        chrono::Utc::now(),
-    )?;
     let session_path = if let Some(explicit) = cli.session_path.clone() {
         explicit
     } else if cli.continue_last {
@@ -296,6 +290,25 @@ async fn main() -> Result<()> {
     } else {
         tui::new_session_path(&cwd)
     };
+    // Priority for resuming an existing session (`-c` / `--session`):
+    // explicit CLI `--model` > session's saved active model > `preferences.json` > profile default.
+    let resumed_model_override = if cli.model.is_none() && session_path.is_file() {
+        SessionTree::load(&session_path)
+            .ok()
+            .and_then(|tree| tree.active_model_spec())
+            .filter(|spec| ModelRef::parse(spec).is_ok())
+    } else {
+        None
+    };
+    let route = router.resolve_initial_route(
+        cli.profile.as_deref(),
+        cli.model
+            .as_deref()
+            .or(resumed_model_override.as_deref())
+            .or(persisted_model_override.as_deref()),
+        cli.frontier,
+        chrono::Utc::now(),
+    )?;
 
     // Standalone `--eval` mode without a main prompt: runs read-only diff review via active native provider.
     if cli.prompt.is_none()

@@ -604,8 +604,13 @@ pub async fn handle_slash_command(
                     )),
                 ];
                 for (i, s) in sessions.iter().enumerate() {
+                    let model_part = if s.model.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {}", s.model)
+                    };
                     lines.push(Line::from(format!(
-                        "  [{}] {} ({}, {}m) — {}",
+                        "  [{}] {} ({}, {}m{model_part}) — {}",
                         i + 1,
                         s.short_id,
                         s.created_label,
@@ -630,23 +635,32 @@ pub async fn handle_slash_command(
                 };
                 if let Some(target) = chosen {
                     match kernel.load_session(&target.path).await {
-                        Ok(count) => {
+                        Ok(info) => {
+                            super::sync_kernel_with_catalog(kernel, catalog);
+                            let count = info.message_count;
+                            let active_spec = kernel.active_model().display_with_thinking();
                             transcript.clear();
                             transcript.push_line(Line::from(Span::styled(
                                 format!(
-                                    "  ✓ resumed session {} ({count} messages, {})",
+                                    "  ✓ resumed session {} ({count} messages · {active_spec} · {})",
                                     target.short_id, target.created_label
                                 ),
                                 Style::default()
                                     .fg(Color::Green)
                                     .add_modifier(Modifier::BOLD),
                             )));
+                            if let Some(warn) = info.model_restore_warning {
+                                transcript.push_line(Line::from(Span::styled(
+                                    format!("  ⚠ {warn}"),
+                                    Style::default().fg(Color::Yellow),
+                                )));
+                            }
                             transcript.push_lines(render_restored_messages(
                                 &kernel.session().active_messages(),
                             ));
                             transcript.scroll_to_bottom();
                             Ok(SlashOutcome::Note(format!(
-                                "Resumed {} ({count} msgs)",
+                                "Resumed {} ({count} msgs · {active_spec})",
                                 target.short_id
                             )))
                         }

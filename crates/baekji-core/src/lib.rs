@@ -9,7 +9,7 @@ pub mod question;
 pub mod skills;
 mod tool_exec;
 
-pub use agent::{AgentKernel, KernelRunReport, KernelTelemetry, VerifyState};
+pub use agent::{AgentKernel, KernelRunReport, KernelTelemetry, ResumedSessionInfo, VerifyState};
 pub use approval::{
     ApprovalDecision, ApprovalGate, ApprovalRequest, BashExecPlan, PermissionRules,
 };

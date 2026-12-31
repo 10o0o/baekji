@@ -33,6 +33,9 @@ pub enum SessionEntryKind {
     Label {
         name: String,
     },
+    ModelChange {
+        model: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +150,52 @@ impl SessionTree {
         self.append(SessionEntryKind::Message { message })
     }
 
+    /// Appends a `ModelChange` entry when `model` differs from the active branch's current model.
+    pub fn append_model_change(&mut self, model: impl Into<String>) -> Result<Option<String>> {
+        let model = model.into();
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if self.active_model_spec().as_deref() == Some(trimmed) {
+            return Ok(None);
+        }
+        let id = self.append(SessionEntryKind::ModelChange {
+            model: trimmed.to_string(),
+        })?;
+        Ok(Some(id))
+    }
+
+    /// Returns the most recent model spec (`<provider>/<model_id>[#<thinking>]`) on the active
+    /// branch: latest `ModelChange` walking back from `leaf_id`, falling back to `Header.model`.
+    pub fn active_model_spec(&self) -> Option<String> {
+        let mut cursor = self.leaf_id.as_deref();
+        while let Some(id) = cursor {
+            let Some(&idx) = self.index.get(id) else {
+                break;
+            };
+            let entry = &self.entries[idx];
+            match &entry.kind {
+                SessionEntryKind::ModelChange { model } if !model.trim().is_empty() => {
+                    return Some(model.trim().to_string());
+                }
+                SessionEntryKind::Header(h) if !h.model.trim().is_empty() => {
+                    return Some(h.model.trim().to_string());
+                }
+                _ => {}
+            }
+            cursor = entry.parent_id.as_deref();
+        }
+        for e in &self.entries {
+            if let SessionEntryKind::Header(h) = &e.kind
+                && !h.model.trim().is_empty()
+            {
+                return Some(h.model.trim().to_string());
+            }
+        }
+        None
+    }
+
     pub fn append_compaction(&mut self, summary: String, dropped_count: usize) -> Result<String> {
         self.append_compaction_with_kept(summary, dropped_count, Vec::new(), Vec::new())
     }
@@ -237,7 +286,9 @@ impl SessionTree {
                     ));
                     msgs.extend(kept_messages.iter().cloned());
                 }
-                SessionEntryKind::Header(_) | SessionEntryKind::Label { .. } => {}
+                SessionEntryKind::Header(_)
+                | SessionEntryKind::Label { .. }
+                | SessionEntryKind::ModelChange { .. } => {}
             }
         }
         msgs
@@ -267,6 +318,7 @@ impl SessionTree {
                     format!("compaction (dropped {dropped_count})")
                 }
                 SessionEntryKind::Label { name } => format!("label: {name}"),
+                SessionEntryKind::ModelChange { model } => format!("model -> {model}"),
             };
             lines.push(format!("{active} #{i:02} {short_id} <- {parent} | {desc}"));
         }
@@ -324,6 +376,50 @@ mod tests {
         assert_eq!(msgs3[0].plain_text(), "original full prompt");
         assert!(msgs3[1].plain_text().contains("kept summary"));
         assert_eq!(msgs3[2].plain_text(), "recent turn");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tracks_active_model_across_model_changes_and_branch_forks() {
+        let dir = std::env::temp_dir().join(format!("ah-sess-model-{}", Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        let mut tree =
+            SessionTree::create(&path, "/tmp", "openai-codex/gpt-6.2-sol#medium").unwrap();
+        assert_eq!(
+            tree.active_model_spec().as_deref(),
+            Some("openai-codex/gpt-6.2-sol#medium")
+        );
+        // Deduplicates identical model spec
+        assert!(
+            tree.append_model_change("openai-codex/gpt-6.2-sol#medium")
+                .unwrap()
+                .is_none()
+        );
+
+        let m1 = tree.append_message(Message::user("hello")).unwrap();
+        assert!(
+            tree.append_model_change("coralbricks/deepseek-v4.1-flash-fast#high")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            tree.active_model_spec().as_deref(),
+            Some("coralbricks/deepseek-v4.1-flash-fast#high")
+        );
+
+        // Reloading preserves the latest ModelChange on active leaf
+        let mut reloaded = SessionTree::load(&path).unwrap();
+        assert_eq!(
+            reloaded.active_model_spec().as_deref(),
+            Some("coralbricks/deepseek-v4.1-flash-fast#high")
+        );
+
+        // Forking back before ModelChange restores the earlier branch's model
+        reloaded.fork_to(&m1).unwrap();
+        assert_eq!(
+            reloaded.active_model_spec().as_deref(),
+            Some("openai-codex/gpt-6.2-sol#medium")
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
