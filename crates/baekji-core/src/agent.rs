@@ -468,6 +468,37 @@ impl AgentKernel {
         Ok(msg_count)
     }
 
+    /// Starts a fresh session at `next_session_path` (leaving the previous `.jsonl` intact for
+    /// `/resume`), clearing all session-scoped runtime state while preserving the active model,
+    /// context budget, approval mode, persisted permission rules, and hooks.
+    pub async fn reset_session(&mut self, next_session_path: impl AsRef<Path>) -> Result<String> {
+        let next_session = SessionTree::create(
+            next_session_path,
+            &self.cwd.to_string_lossy(),
+            &self.active_model.canonical_key(),
+        )?;
+        self.provider.close().await;
+        self.async_bash.kill_all().await;
+        self.session = next_session;
+        self.read_cache.lock().await.clear();
+        self.cache_meter.reset();
+        self.last_api_context_tokens = 0;
+        self.last_api_msg_count = 0;
+        self.verify_state = VerifyState::default();
+        self.telemetry = KernelTelemetry::default();
+        self.checkpoints = CheckpointStack::default();
+        self.approval_gate.clear_session_approvals();
+        self.repo_map_cache = RepoMapCache::default();
+        self.skills = SkillIndex::discover(&self.cwd);
+        self.system_prompt = build_system_prompt(
+            &self.cwd,
+            &self.active_model,
+            &self.cfg,
+            &mut self.repo_map_cache,
+        );
+        Ok(self.session.session_id())
+    }
+
     pub async fn switch_model(&mut self, spec: &str) -> Result<()> {
         let next = ModelRef::parse(spec)?;
         let next_provider = self.router.build_native_provider(&next)?;
@@ -1736,6 +1767,49 @@ mod tests {
             kernel_uncapped.display_context_limit_tokens(),
             (1_048_576, false)
         );
+    }
+
+    #[tokio::test]
+    async fn reset_session_starts_fresh_jsonl_and_clears_session_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(mk_turn(
+            vec![ContentBlock::Text {
+                text: "first turn answer".into(),
+            }],
+            StopReason::Stop,
+        ))]));
+        let mut cfg = HarnessConfig::default();
+        cfg.sandbox.approval_mode = ApprovalMode::Suggest;
+        let mut kernel = build_test_kernel(tmp.path(), cfg, provider);
+        kernel.set_context_budget(500_000);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let _ = kernel
+            .run_prompt("hello old session", tx, None, CancellationToken::new())
+            .await
+            .unwrap();
+        let old_id = kernel.session().session_id();
+        let old_path = tmp.path().join("sess.jsonl");
+        assert!(old_path.is_file());
+        assert_eq!(kernel.session().active_messages().len(), 2);
+        assert!(kernel.estimated_context_tokens() > 0);
+
+        // Start a fresh session at a new path
+        let next_path = tmp.path().join("sess-next.jsonl");
+        let new_id = kernel.reset_session(&next_path).await.unwrap();
+        assert_ne!(new_id, old_id);
+        assert!(next_path.is_file());
+        assert!(kernel.session().active_messages().is_empty());
+        assert_eq!(kernel.checkpoint_count(), 0);
+        assert_eq!(kernel.last_api_context_tokens, 0);
+        assert_eq!(kernel.cache_meter().turns, 0);
+        // User/workspace preferences survive session reset
+        assert_eq!(kernel.approval_mode(), ApprovalMode::Suggest);
+        assert_eq!(kernel.context_budget_tokens(), 500_000);
+        // Previous session file remains intact for `/resume`
+        let preserved = SessionTree::load(&old_path).unwrap();
+        assert_eq!(preserved.session_id(), old_id);
+        assert_eq!(preserved.active_messages().len(), 2);
     }
 
     fn build_test_kernel(

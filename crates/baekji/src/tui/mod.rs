@@ -9,7 +9,7 @@ mod sessions;
 mod viewport;
 
 pub use catalog::ModelCatalog;
-pub use sessions::{find_latest_session_for_cwd, sessions_root_dir};
+pub use sessions::{find_latest_session_for_cwd, new_session_path, sessions_root_dir};
 
 use anyhow::Result;
 use baekji_core::{AgentKernel, ApprovalDecision, ApprovalRequest, UserQuestionRequest};
@@ -1002,6 +1002,42 @@ async fn process_submitted_input(
                 *status_note =
                     perform_rewind(kernel, transcript, input, auth_store, catalog, repo_loc)
                         .await?;
+            }
+            SlashOutcome::NewSession { initial_prompt } => {
+                let had_messages = !kernel.session().active_messages().is_empty();
+                let session_id = if had_messages {
+                    kernel.reset_session(new_session_path(kernel.cwd())).await?
+                } else {
+                    kernel.session().session_id()
+                };
+                let short_id = &session_id[..session_id.len().min(8)];
+                terminal.clear_all(transcript)?;
+                last_assistant_text.clear();
+                *last_tool_card = None;
+                pending_images.clear();
+                queued_prompts.clear();
+                push_welcome_card(transcript, kernel, auth_store, catalog, repo_loc);
+                let banner = if had_messages {
+                    format!("  ✓ started new session {short_id} (previous saved for /resume)")
+                } else {
+                    format!("  ✓ session already fresh ({short_id})")
+                };
+                transcript.push_line(Line::from(Span::styled(
+                    banner,
+                    Style::default()
+                        .fg(theme::green())
+                        .add_modifier(Modifier::BOLD),
+                )));
+                transcript.scroll_to_bottom();
+                spawn_file_scan(kernel.cwd().to_path_buf(), file_tx.clone());
+                *status_note = if had_messages {
+                    format!("New session {short_id}")
+                } else {
+                    "Ready".into()
+                };
+                if let Some(prompt) = initial_prompt {
+                    queued_prompts.push_back(prompt);
+                }
             }
             SlashOutcome::PasteClipboardImage => {
                 *status_note = attach_clipboard_image(input, pending_images);
@@ -3222,5 +3258,16 @@ mod tests {
         );
         toast.clear();
         assert_eq!(toast.active(t0), None);
+    }
+
+    #[test]
+    fn new_command_keeps_inline_initial_prompt_intact() {
+        let (cmd, draft) = split_slash_command_and_trailing("/new fix login bug in auth.rs");
+        assert_eq!(cmd, "/new fix login bug in auth.rs");
+        assert!(draft.is_empty());
+
+        let (cmd, draft) = split_slash_command_and_trailing("/new");
+        assert_eq!(cmd, "/new");
+        assert!(draft.is_empty());
     }
 }

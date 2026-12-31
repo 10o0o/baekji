@@ -259,6 +259,12 @@ impl ApprovalGate {
         self.always_allowed_tools.clear();
     }
 
+    /// Clears session-scoped temporary tool approvals ("allowed for session") while preserving
+    /// the active approval mode and persisted `permissions.yaml` rules.
+    pub fn clear_session_approvals(&mut self) {
+        self.always_allowed_tools.clear();
+    }
+
     pub fn rules(&self) -> &PermissionRules {
         &self.rules
     }

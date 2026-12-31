@@ -63,6 +63,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/theme", "Switch color theme (dark / light / ansi)"),
     ("/trace", "Toggle thinking trace output (Ctrl+T)"),
+    ("/new", "Start a fresh session (keeps previous for /resume)"),
     ("/resume", "Resume a recent workspace session"),
     ("/diff", "Show colored git diff for workspace"),
     ("/tree", "Show session branch tree"),
@@ -1071,5 +1072,23 @@ mod tests {
         .unwrap();
         assert_eq!(pop.items.len(), 1);
         assert_eq!(pop.items[0].label, "zai-coding");
+
+        buf.clear();
+        buf.insert_str("/ne");
+        let pop = compute_completion_with_state(
+            &buf,
+            &cat,
+            &auth,
+            "openai-codex",
+            "gpt-6.2-sol",
+            None,
+            &[],
+            ApprovalMode::FullAuto,
+            &[],
+            &files,
+        )
+        .unwrap();
+        assert_eq!(pop.items.len(), 1);
+        assert_eq!(pop.items[0].label, "/new");
     }
 }

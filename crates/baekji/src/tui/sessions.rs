@@ -27,6 +27,15 @@ pub fn sessions_root_dir() -> PathBuf {
         .join("sessions")
 }
 
+/// Allocates a fresh timestamp-ordered UUID v7 `.jsonl` path under `sessions_root_dir()`.
+pub fn new_session_path(cwd: &Path) -> PathBuf {
+    let tag = cwd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    sessions_root_dir().join(format!("{tag}-{}.jsonl", uuid::Uuid::now_v7().simple()))
+}
+
 fn legacy_sessions_root_dir() -> PathBuf {
     dirs::state_dir()
         .or_else(dirs::data_local_dir)

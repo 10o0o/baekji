@@ -24,6 +24,7 @@ pub enum SlashOutcome {
     ToggleMouse,
     SetTheme(theme::ThemeMode),
     RewindLastTurn,
+    NewSession { initial_prompt: Option<String> },
     PasteClipboardImage,
     ClearScreen,
     RefreshCatalog,
@@ -531,6 +532,9 @@ pub async fn handle_slash_command(
             }
         },
         "/rewind" => Ok(SlashOutcome::RewindLastTurn),
+        "/new" => Ok(SlashOutcome::NewSession {
+            initial_prompt: (!arg.is_empty()).then(|| arg.to_string()),
+        }),
         "/paste-image" | "/image" => Ok(SlashOutcome::PasteClipboardImage),
         "/theme" => {
             if arg.is_empty() {
@@ -1137,6 +1141,7 @@ fn push_help_lines(transcript: &mut Transcript) {
         Line::from("  /theme [name]       Switch color theme (dark / light / ansi)"),
         Line::from("  /trace              Toggle thinking trace display (Ctrl+T)"),
         Line::from("                      Toggle expanded tool outputs (Ctrl+O)"),
+        Line::from("  /new [prompt]       Start a fresh session (keeps previous for /resume)"),
         Line::from("  /resume [id|idx]    List or resume a recent workspace session"),
         Line::from("  /diff [git-args]    Show colored git diff for current workspace"),
         Line::from("  /tree               Show append-only session branch tree"),

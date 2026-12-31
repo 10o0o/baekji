@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputMode {
@@ -232,19 +231,6 @@ fn load_configs(cli: &Cli, cwd: &Path) -> Result<(HarnessConfig, ProfilesConfig)
     Ok((h, p))
 }
 
-fn default_session_path(cwd: &Path) -> PathBuf {
-    let base = dirs::state_dir()
-        .or_else(dirs::data_local_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("baekji")
-        .join("sessions");
-    let tag = cwd
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("workspace");
-    base.join(format!("{tag}-{}.jsonl", Uuid::now_v7().simple()))
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -306,9 +292,9 @@ async fn main() -> Result<()> {
         explicit
     } else if cli.continue_last {
         tui::find_latest_session_for_cwd(&tui::sessions_root_dir(), &cwd)
-            .unwrap_or_else(|| default_session_path(&cwd))
+            .unwrap_or_else(|| tui::new_session_path(&cwd))
     } else {
-        default_session_path(&cwd)
+        tui::new_session_path(&cwd)
     };
 
     // Standalone `--eval` mode without a main prompt: runs read-only diff review via active native provider.
