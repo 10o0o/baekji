@@ -80,6 +80,12 @@
 brew install 10o0o/tap/baekji
 ```
 
+### Cargo로 설치 (`crates.io`)
+
+```bash
+cargo install baekji
+```
+
 ### 소스 빌드
 
 ```bash

@@ -80,6 +80,12 @@ These empirical findings align with UC Berkeley's *HarnessTax* (`arXiv:2612.0565
 brew install 10o0o/tap/baekji
 ```
 
+### Install via Cargo (`crates.io`)
+
+```bash
+cargo install baekji
+```
+
 ### Build from source
 
 ```bash
