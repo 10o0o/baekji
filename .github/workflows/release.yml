@@ -29,7 +29,7 @@ jobs:
             target: x86_64-apple-darwin
             asset: baekji-macos-x86_64.tar.gz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install musl toolchain
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -48,6 +48,6 @@ jobs:
           tar -czf "dist/${{ matrix.asset }}" -C "target/${{ matrix.target }}/release" baekji
           shasum -a 256 "dist/${{ matrix.asset }}" > "dist/${{ matrix.asset }}.sha256"
       - name: Upload release artifacts
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/*
