@@ -10,11 +10,11 @@
 > **Simple is best.**
 > A blank-sheet Rust coding agent with four core tools, a sub-1k-token prompt, and zero runtime bloat.
 
-[Quick Start](#quick-start) · [Why baekji?](#why-baekji) · [Benchmarks](#benchmarks) · [Providers](#connecting-providers) · [Commands](#everyday-commands-and-shortcuts) · [Config](#optional-configuration) · [Architecture](https://github.com/10o0o/baekji/blob/main/docs/architecture.md)
+[Quick Start](#quick-start) | [Why baekji?](#why-baekji) | [Benchmarks](#benchmarks) | [Providers](#connecting-providers) | [Commands](#everyday-commands-and-shortcuts) | [Config](#optional-configuration) | [Architecture](https://github.com/10o0o/baekji/blob/main/docs/architecture.md)
 
 ![baekji interactive TUI demo](https://raw.githubusercontent.com/10o0o/baekji/main/docs/assets/demo.gif)
 
-*Unedited 1x real-time recording (`opencode-go/deepseek-v4.1-flash#high` — 19.3s, 4 steps, 78% cached, $0.0021).*
+*Unedited 1x real-time recording (`opencode-go/deepseek-v4.1-flash#high`: 19.3s, 4 steps, 78% cached, $0.0021).*
 
 ---
 
@@ -187,7 +187,7 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 
 ### Custom Providers & Coding Plan Subscriptions
 
-Any OpenAI- or Anthropic-compatible provider — including flat-rate coding plans (Z.ai GLM Coding Plan, Kimi For Coding, MiniMax Coding Plan), DeepSeek direct API, or internal gateways — can be declared under `providers:` in `~/.config/baekji/harness.yaml` without touching code:
+Any OpenAI- or Anthropic-compatible provider (including flat-rate coding plans such as Z.ai GLM Coding Plan, Kimi For Coding, and MiniMax Coding Plan, DeepSeek direct API, or internal gateways) can be declared under `providers:` in `~/.config/baekji/harness.yaml` without touching code:
 
 ```yaml
 schema_version: 1
