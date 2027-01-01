@@ -2481,13 +2481,23 @@ pub(crate) fn handle_mouse_event(
             true
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            transcript.start_selection(mouse.column, mouse.row)
+            if transcript.start_scrollbar_drag(mouse.column, mouse.row) {
+                true
+            } else {
+                transcript.start_selection(mouse.column, mouse.row)
+            }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
-            transcript.update_selection(mouse.column, mouse.row)
+            if transcript.is_scrollbar_dragging() {
+                transcript.update_scrollbar_drag(mouse.row)
+            } else {
+                transcript.update_selection(mouse.column, mouse.row)
+            }
         }
         MouseEventKind::Up(MouseButton::Left) => {
-            if let Some(text) = transcript.finish_selection() {
+            if transcript.finish_scrollbar_drag() {
+                true
+            } else if let Some(text) = transcript.finish_selection() {
                 copy_to_clipboard(&text);
                 *status_note = format!("✓ Copied {} chars", text.chars().count());
                 true

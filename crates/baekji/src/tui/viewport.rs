@@ -200,6 +200,8 @@ pub struct Transcript {
     last_max_scroll: usize,
     last_total_visual_rows: usize,
     last_transcript_area: Rect,
+    last_scrollbar_area: Rect,
+    scrollbar_dragging: bool,
     last_view_start: usize,
     /// `(plain_text, is_soft_wrap_continuation)` for each wrapped line in the latest render.
     last_wrapped_plain: Vec<(String, bool)>,
@@ -229,8 +231,71 @@ impl Transcript {
         self.last_total_visual_rows = 0;
         self.last_view_start = 0;
         self.last_wrapped_plain.clear();
+        self.last_scrollbar_area = Rect::default();
+        self.scrollbar_dragging = false;
         self.selection = None;
         self.last_click = None;
+    }
+
+    pub fn is_scrollbar_dragging(&self) -> bool {
+        self.scrollbar_dragging
+    }
+
+    /// Starts a scrollbar click-jump / drag when the pointer hits the right scrollbar gutter.
+    pub fn start_scrollbar_drag(&mut self, col: u16, row: u16) -> bool {
+        let sb = self.last_scrollbar_area;
+        if self.last_max_scroll == 0
+            || sb.width == 0
+            || sb.height == 0
+            || col < sb.left()
+            || col >= sb.right()
+            || row < sb.top()
+            || row >= sb.bottom()
+        {
+            return false;
+        }
+        self.selection = None;
+        self.last_click = None;
+        self.scrollbar_dragging = true;
+        self.scroll_to_scrollbar_row(row)
+    }
+
+    /// Updates scroll position continuously while dragging the scrollbar (ignores X drift).
+    pub fn update_scrollbar_drag(&mut self, row: u16) -> bool {
+        if !self.scrollbar_dragging {
+            return false;
+        }
+        self.scroll_to_scrollbar_row(row)
+    }
+
+    /// Releases an active scrollbar drag without triggering text copy.
+    pub fn finish_scrollbar_drag(&mut self) -> bool {
+        if self.scrollbar_dragging {
+            self.scrollbar_dragging = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn scroll_to_scrollbar_row(&mut self, row: u16) -> bool {
+        let sb = self.last_scrollbar_area;
+        if self.last_max_scroll == 0 || sb.height == 0 {
+            return false;
+        }
+        let top = sb.top();
+        let bottom = sb.bottom().saturating_sub(1);
+        let clamped = row.clamp(top, bottom);
+        let span = bottom.saturating_sub(top);
+        let scroll_y = if span == 0 {
+            0
+        } else {
+            (((clamped - top) as f64 / span as f64) * self.last_max_scroll as f64).round() as usize
+        };
+        self.scroll_from_bottom = self
+            .last_max_scroll
+            .saturating_sub(scroll_y.min(self.last_max_scroll));
+        true
     }
 
     pub fn scroll_up(&mut self, rows: usize) {
@@ -788,6 +853,18 @@ fn render_transcript(
     frame.render_widget(Paragraph::new(slice), text_area);
 
     if max_scroll > 0 {
+        let sb_x = text_area.right();
+        let sb_w = area.right().saturating_sub(sb_x);
+        transcript.last_scrollbar_area = if sb_w > 0 {
+            Rect::new(sb_x, area.y, sb_w, area.height)
+        } else {
+            Rect::default()
+        };
+        let thumb_color = if transcript.scrollbar_dragging {
+            theme::accent()
+        } else {
+            theme::muted()
+        };
         let mut sb_state = ScrollbarState::new(max_scroll + 1).position(scroll_y);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
@@ -795,8 +872,11 @@ fn render_transcript(
             .track_symbol(Some("│"))
             .thumb_symbol("┃")
             .track_style(Style::default().fg(theme::border()))
-            .thumb_style(Style::default().fg(theme::muted()));
+            .thumb_style(Style::default().fg(thumb_color));
         frame.render_stateful_widget(scrollbar, area, &mut sb_state);
+    } else {
+        transcript.last_scrollbar_area = Rect::default();
+        transcript.scrollbar_dragging = false;
     }
 }
 
@@ -1635,6 +1715,39 @@ mod tests {
             t.finish_selection().as_deref(),
             Some("run cargo_test 한글테스트이어지는_소프트랩")
         );
+    }
+
+    #[test]
+    fn scrollbar_click_jump_and_drag_scroll_work_without_triggering_selection() {
+        let mut t = Transcript {
+            last_max_scroll: 100,
+            last_transcript_area: Rect::new(0, 2, 78, 21),
+            last_scrollbar_area: Rect::new(78, 2, 2, 21),
+            ..Default::default()
+        };
+
+        // Click inside text area does NOT engage scrollbar drag
+        assert!(!t.start_scrollbar_drag(40, 12));
+        assert!(!t.is_scrollbar_dragging());
+
+        // Click at top of scrollbar gutter jumps all the way to the top (`scroll_from_bottom = 100`)
+        assert!(t.start_scrollbar_drag(79, 2));
+        assert!(t.is_scrollbar_dragging());
+        assert_eq!(t.scroll_badge().as_deref(), Some("↑100"));
+        assert!(!t.has_selection());
+
+        // Dragging to the midpoint jumps to 50% even if mouse X drifted away from the scrollbar
+        assert!(t.update_scrollbar_drag(12));
+        assert_eq!(t.scroll_badge().as_deref(), Some("↑50"));
+
+        // Dragging past bottom clamps to latest output (`scroll_from_bottom = 0`)
+        assert!(t.update_scrollbar_drag(99));
+        assert_eq!(t.scroll_badge(), None);
+
+        // Mouse-up finishes drag cleanly without emitting selection text
+        assert!(t.finish_scrollbar_drag());
+        assert!(!t.is_scrollbar_dragging());
+        assert!(t.finish_selection().is_none());
     }
 
     #[test]
