@@ -64,6 +64,7 @@ Instead of hardcoded context limits, `baekji` merges real model context windows 
 - **AlternateScreen TUI (`viewport.rs`, `render.rs`):** Clean terminal restore on exit, smooth mouse-wheel transcript scrolling with history scroll-lock, soft-wrap-aware drag/double-click/triple-click auto-copy, live column-aligned Markdown table streaming, and runtime `/theme dark|light|ansi` switching.
 - **Branching `.jsonl` sessions (`session.rs`):** Append-only parent-linked session logs supporting `/resume`, `/fork`, and `/tree` without a database daemon.
 - **Zero-token shell hooks (`hooks.rs`):** Optional `pre_tool` and `post_edit` shell hooks in `~/.config/baekji/hooks.yaml` or `.baekji/hooks.yaml` that add zero prompt tokens when unused.
+- **3-layer instructions (`prompt.rs`):** Frozen at session start with independent anti-starvation byte caps — User Global (`~/.config/baekji/AGENTS.md` → `~/.agents/AGENTS.md`, 4 KiB), Project Shared (Git root → `cwd` `AGENTS.md`/`CLAUDE.md` chain with water-filling fair budgets, 8 KiB), and Project Local (`AGENTS.local.md`, 4 KiB), zero bytes when absent, inspectable via `baekji doctor` and `/context`.
 
 ## Intentionally Omitted
 - No plugin/extension VM or marketplace runtime

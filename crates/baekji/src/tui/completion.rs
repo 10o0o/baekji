@@ -69,6 +69,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/tree", "Show session branch tree"),
     ("/fork", "Fork active branch from a prior message"),
     ("/compact", "Compact earlier messages to free context"),
+    (
+        "/context",
+        "Inspect loaded instructions (user/project/local), skills & context budget",
+    ),
     ("/review", "Read-only diff review with active model"),
     ("/hooks", "Show active pre_tool & post_edit shell hooks"),
     (
@@ -1098,5 +1102,23 @@ mod tests {
         .unwrap();
         assert_eq!(pop.items.len(), 1);
         assert_eq!(pop.items[0].label, "/new");
+
+        buf.clear();
+        buf.insert_str("/cont");
+        let pop = compute_completion_with_state(
+            &buf,
+            &cat,
+            &auth,
+            "openai-codex",
+            "gpt-6.2-sol",
+            None,
+            &[],
+            ApprovalMode::FullAuto,
+            &[],
+            &files,
+        )
+        .unwrap();
+        assert_eq!(pop.items.len(), 1);
+        assert_eq!(pop.items[0].label, "/context");
     }
 }

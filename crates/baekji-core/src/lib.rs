@@ -20,7 +20,12 @@ pub use compaction::{
     plan_compaction, strip_images_for_text_only,
 };
 pub use hooks::HookRunner;
-pub use prompt::{build_system_prompt, build_system_prompt_with_skills};
+pub use prompt::{
+    DEFAULT_SKILL_INDEX_MAX_BYTES, InstructionLayer, InstructionReport,
+    LOCAL_INSTRUCTIONS_MAX_BYTES, LoadedInstruction, PROJECT_INSTRUCTIONS_MAX_BYTES,
+    USER_INSTRUCTIONS_MAX_BYTES, build_system_prompt, build_system_prompt_with_context,
+    build_system_prompt_with_skills, collect_instructions, default_user_instruction_candidates,
+};
 pub use question::{
     UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionRequest,
     ask_user_tool_definition,

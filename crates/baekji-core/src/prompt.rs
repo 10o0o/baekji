@@ -1,27 +1,180 @@
 use crate::skills::SkillIndex;
-use baekji_protocol::{HarnessConfig, ModelRef};
+use baekji_protocol::{ContextConfig, HarnessConfig, ModelRef};
 use baekji_tools::RepoMapCache;
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-const DEFAULT_SKILL_INDEX_MAX_BYTES: usize = 1536;
+pub const DEFAULT_SKILL_INDEX_MAX_BYTES: usize = 1536;
+pub const USER_INSTRUCTIONS_MAX_BYTES: usize = 4_096;
+pub const PROJECT_INSTRUCTIONS_MAX_BYTES: usize = 8_192;
+pub const LOCAL_INSTRUCTIONS_MAX_BYTES: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionLayer {
+    User,
+    Project,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedInstruction {
+    pub layer: InstructionLayer,
+    pub display_path: String,
+    pub path: PathBuf,
+    pub body: String,
+    pub raw_bytes: usize,
+    pub included_bytes: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InstructionReport {
+    pub user: Option<LoadedInstruction>,
+    pub project: Vec<LoadedInstruction>,
+    pub local: Option<LoadedInstruction>,
+}
+
+impl InstructionReport {
+    pub fn is_empty(&self) -> bool {
+        self.user.is_none() && self.project.is_empty() && self.local.is_none()
+    }
+
+    pub fn project_total_bytes(&self) -> usize {
+        self.project.iter().map(|i| i.included_bytes).sum()
+    }
+
+    pub fn any_project_truncated(&self) -> bool {
+        self.project.iter().any(|i| i.truncated)
+    }
+
+    pub fn total_included_bytes(&self) -> usize {
+        self.user.as_ref().map_or(0, |i| i.included_bytes)
+            + self.project_total_bytes()
+            + self.local.as_ref().map_or(0, |i| i.included_bytes)
+    }
+}
+
+/// Ordered candidate paths for Layer 1 (User Global instructions):
+/// `~/.config/baekji/AGENTS.md` first, falling back to `~/.agents/AGENTS.md`.
+/// Never reads third-party tool directories (`~/.claude/`, `~/.codex/`).
+pub fn default_user_instruction_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(cfg_dir) = dirs::config_dir() {
+        out.push(cfg_dir.join("baekji").join("AGENTS.md"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let fallback = home.join(".agents").join("AGENTS.md");
+        if !out.contains(&fallback) {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
+/// Collects the 3-layer instruction hierarchy with independent per-layer byte budgets
+/// (anti-starvation) and canonical-path deduplication:
+/// 1. User Global (`~/.config/baekji/AGENTS.md` -> `~/.agents/AGENTS.md`, max 4 KiB)
+/// 2. Project Shared (Git root -> `cwd` chain of `AGENTS.md` / fallback `CLAUDE.md`, max 8 KiB)
+/// 3. Project Local (`<cwd>/AGENTS.local.md`, max 4 KiB)
+pub fn collect_instructions(
+    cwd: &Path,
+    cfg: &ContextConfig,
+    user_candidates: &[PathBuf],
+) -> InstructionReport {
+    let mut report = InstructionReport::default();
+    let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
+
+    // Layer 1: User Global (first non-empty file wins)
+    if cfg.inject_user_instructions {
+        for cand in user_candidates {
+            if let Some((raw, canonical)) = read_non_empty_unique(cand, &mut seen_canonical) {
+                let display = shorten_home_path(cand);
+                report.user = Some(build_loaded_instruction(
+                    InstructionLayer::User,
+                    display,
+                    cand.clone(),
+                    &raw,
+                    USER_INSTRUCTIONS_MAX_BYTES,
+                ));
+                let _ = canonical;
+                break;
+            }
+        }
+    }
+
+    // Layer 2: Project Shared (Git root -> cwd, at most one file per directory)
+    if cfg.inject_project_instructions {
+        let chain_dirs = project_ancestor_chain(cwd);
+        let root_ref = chain_dirs.first().map(PathBuf::as_path).unwrap_or(cwd);
+        let mut raw_entries: Vec<(String, PathBuf, String)> = Vec::new();
+        for dir in &chain_dirs {
+            for name in ["AGENTS.md", "CLAUDE.md"] {
+                let cand = dir.join(name);
+                if let Some((raw, _)) = read_non_empty_unique(&cand, &mut seen_canonical) {
+                    let display = cand
+                        .strip_prefix(root_ref)
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| name.to_string());
+                    raw_entries.push((display, cand, raw));
+                    break;
+                }
+            }
+        }
+
+        if !raw_entries.is_empty() {
+            let budgets = allocate_fair_budgets(
+                &raw_entries
+                    .iter()
+                    .map(|(_, _, r)| r.len())
+                    .collect::<Vec<_>>(),
+                PROJECT_INSTRUCTIONS_MAX_BYTES,
+            );
+            for ((display, path, raw), budget) in raw_entries.into_iter().zip(budgets) {
+                report.project.push(build_loaded_instruction(
+                    InstructionLayer::Project,
+                    display,
+                    path,
+                    &raw,
+                    budget,
+                ));
+            }
+        }
+
+        // Layer 3: Project Local override (`<cwd>/AGENTS.local.md`)
+        let local_cand = cwd.join("AGENTS.local.md");
+        if let Some((raw, _)) = read_non_empty_unique(&local_cand, &mut seen_canonical) {
+            report.local = Some(build_loaded_instruction(
+                InstructionLayer::Local,
+                "AGENTS.local.md".to_string(),
+                local_cand,
+                &raw,
+                LOCAL_INSTRUCTIONS_MAX_BYTES,
+            ));
+        }
+    }
+
+    report
+}
 
 /// Builds a frozen, ultra-lean (<1k tok) system prompt proven by `pi-lean v1.5` (1,118 trials)
 /// to cut Turn-1 input tokens by 76% while preserving 93%+ KV-Cache hit rate across turns.
 ///
-/// Calls [`build_system_prompt_with_skills`] with `skills = None` so host `$HOME/.agents/skills`
-/// never pollutes cleanroom/test callers.
+/// Calls [`build_system_prompt_with_context`] with empty user instruction candidates and
+/// `skills = None` so host `$HOME` never pollutes cleanroom/test callers.
 pub fn build_system_prompt(
     cwd: &Path,
     model: &ModelRef,
     cfg: &HarnessConfig,
     repo_map_cache: &mut RepoMapCache,
 ) -> String {
-    build_system_prompt_with_skills(cwd, model, cfg, repo_map_cache, None)
+    build_system_prompt_with_context(cwd, model, cfg, repo_map_cache, None, &[]).0
 }
 
-/// Builds the system prompt and, only when `cfg.context.inject_skill_index` is enabled and
-/// `skills` is non-empty, appends a compact `<available_skills>` discovery index capped at
-/// 1536 bytes. When `skills` is `None` or empty, output is byte-identical to [`build_system_prompt`].
+/// Compatibility helper preserving the cleanroom `skills`-only signature (no host `$HOME` user
+/// instructions injected).
 pub fn build_system_prompt_with_skills(
     cwd: &Path,
     model: &ModelRef,
@@ -29,6 +182,20 @@ pub fn build_system_prompt_with_skills(
     repo_map_cache: &mut RepoMapCache,
     skills: Option<&SkillIndex>,
 ) -> String {
+    build_system_prompt_with_context(cwd, model, cfg, repo_map_cache, skills, &[]).0
+}
+
+/// Builds the full frozen system prompt alongside a structured [`InstructionReport`] for
+/// diagnostics (`baekji doctor` and TUI `/context`). When no instruction files or skills exist,
+/// the output is 100% byte-identical to [`build_system_prompt`].
+pub fn build_system_prompt_with_context(
+    cwd: &Path,
+    model: &ModelRef,
+    cfg: &HarnessConfig,
+    repo_map_cache: &mut RepoMapCache,
+    skills: Option<&SkillIndex>,
+    user_instruction_candidates: &[PathBuf],
+) -> (String, InstructionReport) {
     let is_codex = model.is_codex_grammar_model();
     let bash_line = if cfg.async_bash.enabled {
         format!(
@@ -62,11 +229,23 @@ pub fn build_system_prompt_with_skills(
         cwd.display()
     );
 
-    if cfg.context.inject_project_instructions
-        && let Some((fname, body)) = load_project_instructions(cwd, 4096)
-    {
+    let report = collect_instructions(cwd, &cfg.context, user_instruction_candidates);
+    if let Some(ref user_inst) = report.user {
         prompt.push_str(&format!(
-            "\n\n<project_instructions file=\"{fname}\">\n{body}\n</project_instructions>"
+            "\n\n<user_instructions file=\"{}\">\n{}\n</user_instructions>",
+            user_inst.display_path, user_inst.body
+        ));
+    }
+    for proj_inst in &report.project {
+        prompt.push_str(&format!(
+            "\n\n<project_instructions file=\"{}\">\n{}\n</project_instructions>",
+            proj_inst.display_path, proj_inst.body
+        ));
+    }
+    if let Some(ref local_inst) = report.local {
+        prompt.push_str(&format!(
+            "\n\n<local_instructions file=\"{}\">\n{}\n</local_instructions>",
+            local_inst.display_path, local_inst.body
         ));
     }
 
@@ -88,38 +267,134 @@ pub fn build_system_prompt_with_skills(
             prompt.push_str(&rendered);
         }
     }
-    prompt
+    (prompt, report)
 }
 
-/// Loads `AGENTS.md` (fallback `CLAUDE.md`) from the workspace root, strictly capped to
-/// `max_bytes` so prompt caching and lean Turn-1 token budgets stay intact.
-fn load_project_instructions(cwd: &Path, max_bytes: usize) -> Option<(&'static str, String)> {
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let path = cwd.join(name);
-        if path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&path)
-        {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.len() <= max_bytes {
-                return Some((name, trimmed.to_string()));
-            }
-            let mut cut = max_bytes;
-            while cut > 0 && !trimmed.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            return Some((
-                name,
-                format!(
-                    "{}\n[... truncated at {max_bytes} bytes; use `read` on {name} for full text]",
-                    &trimmed[..cut]
-                ),
-            ));
+fn read_non_empty_unique(
+    path: &Path,
+    seen_canonical: &mut HashSet<PathBuf>,
+) -> Option<(String, PathBuf)> {
+    if !path.is_file() {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !seen_canonical.insert(canonical.clone()) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((trimmed.to_string(), canonical))
+}
+
+fn build_loaded_instruction(
+    layer: InstructionLayer,
+    display_path: String,
+    path: PathBuf,
+    trimmed: &str,
+    max_bytes: usize,
+) -> LoadedInstruction {
+    let raw_bytes = trimmed.len();
+    if raw_bytes <= max_bytes {
+        return LoadedInstruction {
+            layer,
+            display_path,
+            path,
+            body: trimmed.to_string(),
+            raw_bytes,
+            included_bytes: raw_bytes,
+            truncated: false,
+        };
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !trimmed.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let body = format!(
+        "{}\n[... truncated at {max_bytes} bytes; use `read` on {display_path} for full text]",
+        &trimmed[..cut]
+    );
+    LoadedInstruction {
+        layer,
+        display_path,
+        path,
+        body,
+        raw_bytes,
+        included_bytes: cut,
+        truncated: true,
+    }
+}
+
+/// Returns directories from the nearest Git root down to `cwd` (inclusive).
+/// If `cwd` is outside a Git repository, returns `[cwd]`.
+fn project_ancestor_chain(cwd: &Path) -> Vec<PathBuf> {
+    let mut chain = Vec::new();
+    let mut found_git = false;
+    for dir in cwd.ancestors() {
+        chain.push(dir.to_path_buf());
+        if dir.join(".git").exists() {
+            found_git = true;
+            break;
         }
     }
-    None
+    if !found_git {
+        return vec![cwd.to_path_buf()];
+    }
+    chain.reverse();
+    chain
+}
+
+/// Water-filling fair budget allocator so a large root `AGENTS.md` can never starve nested
+/// subdirectory `AGENTS.md` files under a shared layer cap.
+fn allocate_fair_budgets(sizes: &[usize], total_cap: usize) -> Vec<usize> {
+    let n = sizes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let sum: usize = sizes.iter().sum();
+    if sum <= total_cap {
+        return sizes.to_vec();
+    }
+    let mut budgets = vec![0usize; n];
+    let mut remaining_cap = total_cap;
+    let mut active: Vec<usize> = (0..n).collect();
+
+    while !active.is_empty() && remaining_cap > 0 {
+        let share = (remaining_cap / active.len()).max(1);
+        let mut next_active = Vec::new();
+        let mut progressed = false;
+        for &idx in &active {
+            let need = sizes[idx].saturating_sub(budgets[idx]);
+            if need <= share {
+                budgets[idx] += need;
+                remaining_cap = remaining_cap.saturating_sub(need);
+                progressed = true;
+            } else {
+                next_active.push(idx);
+            }
+        }
+        if !progressed {
+            let base = remaining_cap / next_active.len();
+            let extra = remaining_cap % next_active.len();
+            for (pos, &idx) in next_active.iter().enumerate() {
+                budgets[idx] += base + usize::from(pos < extra);
+            }
+            break;
+        }
+        active = next_active;
+    }
+    budgets
+}
+
+fn shorten_home_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rel.to_string_lossy().replace('\\', "/"));
+    }
+    path.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -127,22 +402,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn injects_agents_md_capped_at_4kb() {
+    fn injects_agents_md_capped_at_project_budget() {
         let tmp = tempfile::tempdir().unwrap();
-        let big = "rule-line\n".repeat(700); // ~7,000 bytes
+        let big = "rule-line\n".repeat(1000); // ~10,000 bytes > 8,192 B project cap
         std::fs::write(tmp.path().join("AGENTS.md"), &big).unwrap();
         let model = ModelRef::parse("openai-codex/gpt-6.2-sol#medium").unwrap();
         let cfg = HarnessConfig::default();
         let mut cache = RepoMapCache::default();
 
-        let prompt = build_system_prompt(tmp.path(), &model, &cfg, &mut cache);
+        let (prompt, report) =
+            build_system_prompt_with_context(tmp.path(), &model, &cfg, &mut cache, None, &[]);
         assert!(prompt.contains("<project_instructions file=\"AGENTS.md\">"));
-        assert!(prompt.contains("truncated at 4096 bytes"));
-        assert!(prompt.len() < 7000);
+        assert!(prompt.contains("truncated at 8192 bytes"));
+        assert_eq!(report.project.len(), 1);
+        assert!(report.project[0].truncated);
+        assert_eq!(
+            report.project[0].included_bytes,
+            PROJECT_INSTRUCTIONS_MAX_BYTES
+        );
     }
 
     #[test]
-    fn cleanroom_zero_byte_overhead_when_skills_empty_or_disabled() {
+    fn three_layer_hierarchy_orders_user_project_chain_and_local_with_anti_starvation() {
+        let home = tempfile::tempdir().unwrap();
+        let user_primary = home.path().join("baekji-AGENTS.md");
+        let user_fallback = home.path().join("agents-AGENTS.md");
+        // Oversized user global file (6,000 B > 4,096 B cap) must NOT starve project or local layers
+        std::fs::write(&user_primary, "U".repeat(6_000)).unwrap();
+        std::fs::write(&user_fallback, "FALLBACK_SHOULD_NOT_LOAD").unwrap();
+
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        // Huge root AGENTS.md (7,500 B) + nested crate AGENTS.md (2,000 B) -> fair share prevents starvation
+        std::fs::write(
+            repo.path().join("AGENTS.md"),
+            format!("ROOT_RULE\n{}", "R".repeat(7_500)),
+        )
+        .unwrap();
+        let nested = repo.path().join("crates").join("api");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join("AGENTS.md"),
+            format!("NESTED_RULE\n{}", "N".repeat(1_900)),
+        )
+        .unwrap();
+        std::fs::write(nested.join("AGENTS.local.md"), "LOCAL_OVERRIDE_RULE").unwrap();
+
+        let model = ModelRef::parse("openai-codex/gpt-6.2-sol#medium").unwrap();
+        let cfg = HarnessConfig::default();
+        let mut cache = RepoMapCache::default();
+
+        let (prompt, report) = build_system_prompt_with_context(
+            &nested,
+            &model,
+            &cfg,
+            &mut cache,
+            None,
+            &[user_primary.clone(), user_fallback],
+        );
+
+        // User layer capped at 4096 B; fallback skipped
+        let user = report.user.as_ref().expect("user layer loaded");
+        assert!(user.truncated);
+        assert_eq!(user.included_bytes, USER_INSTRUCTIONS_MAX_BYTES);
+        assert!(!prompt.contains("FALLBACK_SHOULD_NOT_LOAD"));
+
+        // Project chain loaded root -> nested; nested 1.9 KiB kept intact via water-filling!
+        assert_eq!(report.project.len(), 2);
+        assert_eq!(report.project[0].display_path, "AGENTS.md");
+        assert!(report.project[0].truncated);
+        assert_eq!(report.project[1].display_path, "crates/api/AGENTS.md");
+        assert!(!report.project[1].truncated);
+        assert!(report.project_total_bytes() <= PROJECT_INSTRUCTIONS_MAX_BYTES);
+
+        // Local layer loaded cleanly after project chain
+        let local = report.local.as_ref().expect("local layer loaded");
+        assert!(!local.truncated);
+        assert!(prompt.contains("LOCAL_OVERRIDE_RULE"));
+
+        // Strict ordering: <user_instructions> < root <project_instructions> < nested <project_instructions> < <local_instructions>
+        let p_user = prompt.find("<user_instructions").unwrap();
+        let p_root = prompt.find("ROOT_RULE").unwrap();
+        let p_nested = prompt.find("NESTED_RULE").unwrap();
+        let p_local = prompt.find("<local_instructions").unwrap();
+        assert!(p_user < p_root && p_root < p_nested && p_nested < p_local);
+    }
+
+    #[test]
+    fn cleanroom_zero_byte_overhead_when_instructions_and_skills_absent() {
         let tmp = tempfile::tempdir().unwrap();
         let skills_root = tempfile::tempdir().unwrap();
         let web_dir = skills_root.path().join("web");
@@ -159,28 +506,41 @@ mod tests {
         let mut c0 = RepoMapCache::default();
         let base = build_system_prompt(tmp.path(), &model, &cfg, &mut c0);
 
-        // 1. Empty SkillIndex (cleanroom/benchmark) must be 100% byte-identical to None.
+        // 1. Missing user instruction candidates + empty SkillIndex must be 100% byte-identical.
         let empty_skills = SkillIndex::discover_in_roots(&[tmp.path().join("missing-skills")]);
         assert!(empty_skills.is_empty());
         assert_eq!(empty_skills.format_prompt_index(1536), "");
         let mut c1 = RepoMapCache::default();
-        let with_empty =
-            build_system_prompt_with_skills(tmp.path(), &model, &cfg, &mut c1, Some(&empty_skills));
+        let (with_empty, rep_empty) = build_system_prompt_with_context(
+            tmp.path(),
+            &model,
+            &cfg,
+            &mut c1,
+            Some(&empty_skills),
+            &[tmp.path().join("missing-user-agents.md")],
+        );
+        assert!(rep_empty.is_empty());
         assert_eq!(with_empty.as_bytes(), base.as_bytes());
 
-        // 2. Non-empty SkillIndex with `inject_skill_index = false` must also be byte-identical.
+        // 2. Non-empty SkillIndex & user instructions with toggles disabled must be byte-identical.
+        let user_dir = tempfile::tempdir().unwrap();
+        let user_file = user_dir.path().join("user-agents.md");
+        std::fs::write(&user_file, "always speak Korean").unwrap();
         let populated = SkillIndex::discover_in_roots(&[skills_root.path().to_path_buf()]);
         assert!(!populated.is_empty());
         let mut disabled_cfg = cfg.clone();
         disabled_cfg.context.inject_skill_index = false;
+        disabled_cfg.context.inject_user_instructions = false;
         let mut c2 = RepoMapCache::default();
-        let with_disabled = build_system_prompt_with_skills(
+        let (with_disabled, rep_disabled) = build_system_prompt_with_context(
             tmp.path(),
             &model,
             &disabled_cfg,
             &mut c2,
             Some(&populated),
+            &[user_file],
         );
+        assert!(rep_disabled.user.is_none());
         assert_eq!(with_disabled.as_bytes(), base.as_bytes());
     }
 

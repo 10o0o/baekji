@@ -1,7 +1,11 @@
 mod tui;
 
 use anyhow::{Context, Result};
-use baekji_core::AgentKernel;
+use baekji_core::{
+    AgentKernel, DEFAULT_SKILL_INDEX_MAX_BYTES, LOCAL_INSTRUCTIONS_MAX_BYTES,
+    PROJECT_INSTRUCTIONS_MAX_BYTES, SkillIndex, USER_INSTRUCTIONS_MAX_BYTES, collect_instructions,
+    default_user_instruction_candidates,
+};
 use baekji_protocol::{
     ApprovalMode, EvalStreamEvent, HarnessConfig, HooksConfig, JsonStreamEvent, ModelRef,
     ProfilesConfig, SessionTree, StreamDelta, TransportMode, UserPreferences,
@@ -255,7 +259,7 @@ async fn main() -> Result<()> {
                 device_code,
             } => run_login(provider, *device_code, &harness_cfg, &auth_store).await,
             Commands::Profiles => run_profiles(&harness_cfg, &profiles_cfg),
-            Commands::Doctor => run_doctor(&harness_cfg, &profiles_cfg, &auth_store),
+            Commands::Doctor => run_doctor(&cwd, &harness_cfg, &profiles_cfg, &auth_store),
         };
     }
 
@@ -510,7 +514,7 @@ fn run_profiles(h: &HarnessConfig, p: &ProfilesConfig) -> Result<()> {
     Ok(())
 }
 
-fn run_doctor(h: &HarnessConfig, p: &ProfilesConfig, store: &AuthStore) -> Result<()> {
+fn run_doctor(cwd: &Path, h: &HarnessConfig, p: &ProfilesConfig, store: &AuthStore) -> Result<()> {
     println!(
         "[PASS] config                 schema_v={} approval={} async_bash={} hooks={}",
         h.schema_version,
@@ -539,6 +543,86 @@ fn run_doctor(h: &HarnessConfig, p: &ProfilesConfig, store: &AuthStore) -> Resul
         h.default_profile
     );
     println!("[INFO] auth store             {}", store.path().display());
+
+    let user_cands = default_user_instruction_candidates();
+    let inst = collect_instructions(cwd, &h.context, &user_cands);
+    match &inst.user {
+        Some(u) => {
+            let tag = if u.truncated { "WARN" } else { "INFO" };
+            let trunc = if u.truncated { " [truncated]" } else { "" };
+            println!(
+                "[{tag}] instructions:user      {} ({} B / {} B){trunc}",
+                u.display_path, u.included_bytes, USER_INSTRUCTIONS_MAX_BYTES
+            );
+        }
+        None => {
+            let status = if h.context.inject_user_instructions {
+                "none (~/.config/baekji/AGENTS.md)"
+            } else {
+                "disabled"
+            };
+            println!("[INFO] instructions:user      {status}");
+        }
+    }
+    if !inst.project.is_empty() {
+        let tag = if inst.any_project_truncated() {
+            "WARN"
+        } else {
+            "INFO"
+        };
+        let names = inst
+            .project
+            .iter()
+            .map(|i| {
+                if i.truncated {
+                    format!("{} [truncated]", i.display_path)
+                } else {
+                    i.display_path.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "[{tag}] instructions:project   {} ({} B / {} B)",
+            names,
+            inst.project_total_bytes(),
+            PROJECT_INSTRUCTIONS_MAX_BYTES
+        );
+    } else {
+        let status = if h.context.inject_project_instructions {
+            "none"
+        } else {
+            "disabled"
+        };
+        println!("[INFO] instructions:project   {status}");
+    }
+    match &inst.local {
+        Some(l) => {
+            let tag = if l.truncated { "WARN" } else { "INFO" };
+            let trunc = if l.truncated { " [truncated]" } else { "" };
+            println!(
+                "[{tag}] instructions:local     {} ({} B / {} B){trunc}",
+                l.display_path, l.included_bytes, LOCAL_INSTRUCTIONS_MAX_BYTES
+            );
+        }
+        None => {
+            println!("[INFO] instructions:local     none");
+        }
+    }
+    let skills = SkillIndex::discover(cwd);
+    let skill_idx_bytes = if h.context.inject_skill_index {
+        skills
+            .format_prompt_index(DEFAULT_SKILL_INDEX_MAX_BYTES)
+            .len()
+    } else {
+        0
+    };
+    println!(
+        "[INFO] skills                 {} discovered (index {} B / {} B)",
+        skills.list().len(),
+        skill_idx_bytes,
+        DEFAULT_SKILL_INDEX_MAX_BYTES
+    );
 
     let registry = ProviderRegistry::from_config(h);
     let mut connected_count = 0usize;

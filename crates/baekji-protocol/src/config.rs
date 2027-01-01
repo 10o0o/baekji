@@ -186,6 +186,8 @@ pub struct ContextConfig {
     #[serde(default = "default_true")]
     pub inject_cold_repo_map: bool,
     #[serde(default = "default_true")]
+    pub inject_user_instructions: bool,
+    #[serde(default = "default_true")]
     pub inject_project_instructions: bool,
     #[serde(default = "default_true")]
     pub inject_skill_index: bool,
@@ -207,6 +209,7 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             inject_cold_repo_map: true,
+            inject_user_instructions: true,
             inject_project_instructions: true,
             inject_skill_index: true,
             repo_map_max_entries: default_repo_map_max_entries(),

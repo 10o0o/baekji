@@ -2206,9 +2206,8 @@ fn split_slash_command_and_trailing(raw: &str) -> (String, String) {
     let (clean_cmd, extra_trailing) = match head {
         // Commands taking zero arguments: keep everything after `head` as draft text.
         "/undo" | "/rewind" | "/trace" | "/mouse" | "/clear" | "/help" | "/hooks" | "/skills"
-        | "/copy" | "/tree" | "/compact" | "/paste-image" | "/image" | "/quit" | "/exit" => {
-            (head.to_string(), after_head.to_string())
-        }
+        | "/copy" | "/tree" | "/compact" | "/context" | "/paste-image" | "/image" | "/quit"
+        | "/exit" => (head.to_string(), after_head.to_string()),
         // Commands taking a single identifier argument: keep anything after the first arg as draft text.
         "/model" | "/thinking" | "/effort" | "/mode" | "/theme" | "/disconnect" | "/fork"
         | "/resume" => {

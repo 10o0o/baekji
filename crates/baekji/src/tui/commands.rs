@@ -4,7 +4,10 @@ use crate::tui::render::format_git_diff_lines;
 use crate::tui::sessions::{discover_recent_sessions, render_restored_session, sessions_root_dir};
 use crate::tui::viewport::{InlineTerminal, ScreenState, Transcript, theme};
 use anyhow::Result;
-use baekji_core::AgentKernel;
+use baekji_core::{
+    AgentKernel, DEFAULT_SKILL_INDEX_MAX_BYTES, LOCAL_INSTRUCTIONS_MAX_BYTES,
+    PROJECT_INSTRUCTIONS_MAX_BYTES, USER_INSTRUCTIONS_MAX_BYTES,
+};
 use baekji_protocol::{ApprovalMode, EvalStreamEvent, ThinkingLevel, UserPreferences};
 use baekji_providers::AuthStore;
 use base64::Engine as _;
@@ -787,6 +790,144 @@ pub async fn handle_slash_command(
             transcript.scroll_to_bottom();
             Ok(SlashOutcome::Note(msg))
         }
+        "/context" => {
+            let inst = kernel.instruction_report();
+            let used = kernel.estimated_context_tokens();
+            let (disp_limit, capped) = kernel.display_context_limit_tokens();
+            let cap_tag = if capped {
+                format!(
+                    " ({}k cap of {}k window)",
+                    disp_limit / 1000,
+                    kernel.context_budget_tokens() / 1000
+                )
+            } else {
+                format!(" ({}k window)", kernel.context_budget_tokens() / 1000)
+            };
+            let sys_bytes = kernel.system_prompt_bytes();
+            let skills = kernel.skills();
+            let skill_idx_bytes = if kernel.config().context.inject_skill_index {
+                skills
+                    .format_prompt_index(DEFAULT_SKILL_INDEX_MAX_BYTES)
+                    .len()
+            } else {
+                0
+            };
+
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(
+                        "Context & Instructions ({})",
+                        kernel.active_model().display_with_thinking()
+                    ),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!(
+                    "  budget      : ~{}k used{cap_tag} · system prompt {} B (~{} tok)",
+                    used / 1000,
+                    sys_bytes,
+                    sys_bytes / 4
+                )),
+            ];
+
+            match &inst.user {
+                Some(u) => {
+                    let trunc = if u.truncated { "  ⚠ truncated" } else { "" };
+                    let color = if u.truncated {
+                        Color::Yellow
+                    } else {
+                        Color::Reset
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  user        : {} ({} B / {} B){trunc}",
+                            u.display_path, u.included_bytes, USER_INSTRUCTIONS_MAX_BYTES
+                        ),
+                        Style::default().fg(color),
+                    )));
+                }
+                None => {
+                    let label = if kernel.config().context.inject_user_instructions {
+                        "none (~/.config/baekji/AGENTS.md)"
+                    } else {
+                        "disabled"
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("  user        : {label}"),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            }
+
+            if inst.project.is_empty() {
+                let label = if kernel.config().context.inject_project_instructions {
+                    "none (AGENTS.md / CLAUDE.md)"
+                } else {
+                    "disabled"
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("  project     : {label}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                for p in &inst.project {
+                    let trunc = if p.truncated { "  ⚠ truncated" } else { "" };
+                    let color = if p.truncated {
+                        Color::Yellow
+                    } else {
+                        Color::Reset
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  project     : {} ({} B / {} B chain){trunc}",
+                            p.display_path, p.included_bytes, PROJECT_INSTRUCTIONS_MAX_BYTES
+                        ),
+                        Style::default().fg(color),
+                    )));
+                }
+            }
+
+            match &inst.local {
+                Some(l) => {
+                    let trunc = if l.truncated { "  ⚠ truncated" } else { "" };
+                    let color = if l.truncated {
+                        Color::Yellow
+                    } else {
+                        Color::Reset
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  local       : {} ({} B / {} B){trunc}",
+                            l.display_path, l.included_bytes, LOCAL_INSTRUCTIONS_MAX_BYTES
+                        ),
+                        Style::default().fg(color),
+                    )));
+                }
+                None => {
+                    lines.push(Line::from(Span::styled(
+                        "  local       : none (AGENTS.local.md)",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            }
+
+            lines.push(Line::from(format!(
+                "  skills      : {} discovered (index {} B / {} B)",
+                skills.list().len(),
+                skill_idx_bytes,
+                DEFAULT_SKILL_INDEX_MAX_BYTES
+            )));
+
+            transcript.push_lines(lines);
+            transcript.scroll_to_bottom();
+            Ok(SlashOutcome::Note(format!(
+                "Context: {} B instructions · {} skills",
+                inst.total_included_bytes(),
+                skills.list().len()
+            )))
+        }
         "/hooks" => {
             let hooks = &kernel.config().hooks;
             let mut lines = vec![
@@ -1166,6 +1307,7 @@ fn push_help_lines(transcript: &mut Transcript) {
         Line::from("  /tree               Show append-only session branch tree"),
         Line::from("  /fork <id-prefix>   Fork active branch from a prior message"),
         Line::from("  /compact            Compact earlier messages to free context"),
+        Line::from("  /context            Inspect active instructions, skills, and context budget"),
         Line::from("  /review             Read-only diff review with active model"),
         Line::from("  /hooks              Show active pre_tool & post_edit shell hooks"),
         Line::from("  /skills             List discovered ~/.agents/skills/*/SKILL.md"),

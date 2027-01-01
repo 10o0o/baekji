@@ -5,7 +5,9 @@ use crate::compaction::{
     cap_wire_tool_images, estimate_messages_tokens, plan_compaction, strip_images_for_text_only,
 };
 use crate::hooks::HookRunner;
-use crate::prompt::build_system_prompt_with_skills;
+use crate::prompt::{
+    InstructionReport, build_system_prompt_with_context, default_user_instruction_candidates,
+};
 use crate::question::{UserQuestionRequest, ask_user_tool_definition};
 use crate::skills::SkillIndex;
 use anyhow::{Context, Result};
@@ -90,6 +92,7 @@ pub struct AgentKernel {
     provider: Arc<dyn NativeProvider>,
     session: SessionTree,
     system_prompt: String,
+    instruction_report: InstructionReport,
     tools: Vec<ToolDef>,
     pub(crate) read_cache: Arc<Mutex<ReadCache>>,
     repo_map_cache: RepoMapCache,
@@ -193,12 +196,14 @@ impl AgentKernel {
     ) -> Result<Self> {
         let mut repo_map_cache = RepoMapCache::default();
         let skills = SkillIndex::discover(&cwd);
-        let system_prompt = build_system_prompt_with_skills(
+        let user_candidates = default_user_instruction_candidates();
+        let (system_prompt, instruction_report) = build_system_prompt_with_context(
             &cwd,
             &active_model,
             &cfg,
             &mut repo_map_cache,
             Some(&skills),
+            &user_candidates,
         );
         let async_floor = if cfg.async_bash.enabled {
             Some(cfg.async_bash.detach_floor_ms)
@@ -222,6 +227,7 @@ impl AgentKernel {
             provider,
             session,
             system_prompt,
+            instruction_report,
             tools,
             read_cache: Arc::new(Mutex::new(ReadCache::default())),
             repo_map_cache,
@@ -253,6 +259,28 @@ impl AgentKernel {
 
     pub fn active_model(&self) -> &ModelRef {
         &self.active_model
+    }
+
+    pub fn instruction_report(&self) -> &InstructionReport {
+        &self.instruction_report
+    }
+
+    pub fn system_prompt_bytes(&self) -> usize {
+        self.system_prompt.len()
+    }
+
+    fn rebuild_system_prompt(&mut self) {
+        let user_candidates = default_user_instruction_candidates();
+        let (prompt, report) = build_system_prompt_with_context(
+            &self.cwd,
+            &self.active_model,
+            &self.cfg,
+            &mut self.repo_map_cache,
+            Some(&self.skills),
+            &user_candidates,
+        );
+        self.system_prompt = prompt;
+        self.instruction_report = report;
     }
 
     pub fn available_models(&self) -> Vec<String> {
@@ -523,13 +551,7 @@ impl AgentKernel {
                                     &self.active_model.provider,
                                     &self.active_model.model_id,
                                 );
-                                self.system_prompt = build_system_prompt_with_skills(
-                                    &self.cwd,
-                                    &self.active_model,
-                                    &self.cfg,
-                                    &mut self.repo_map_cache,
-                                    Some(&self.skills),
-                                );
+                                self.rebuild_system_prompt();
                                 restored_model = Some(target);
                             }
                             Err(e) => {
@@ -581,13 +603,7 @@ impl AgentKernel {
         self.approval_gate.clear_session_approvals();
         self.repo_map_cache = RepoMapCache::default();
         self.skills = SkillIndex::discover(&self.cwd);
-        self.system_prompt = build_system_prompt_with_skills(
-            &self.cwd,
-            &self.active_model,
-            &self.cfg,
-            &mut self.repo_map_cache,
-            Some(&self.skills),
-        );
+        self.rebuild_system_prompt();
         Ok(self.session.session_id())
     }
 
@@ -600,13 +616,7 @@ impl AgentKernel {
         self.provider_configured = true;
         self.supports_vision =
             infer_model_supports_vision(&self.active_model.provider, &self.active_model.model_id);
-        self.system_prompt = build_system_prompt_with_skills(
-            &self.cwd,
-            &self.active_model,
-            &self.cfg,
-            &mut self.repo_map_cache,
-            Some(&self.skills),
-        );
+        self.rebuild_system_prompt();
         let _ = self
             .session
             .append_model_change(self.active_model.display_with_thinking());

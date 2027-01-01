@@ -13,6 +13,7 @@ output_slicer:
 context:
   inject_cold_repo_map: true
   repo_map_max_entries: 40
+  inject_user_instructions: true
   inject_project_instructions: true
   inject_skill_index: true
   enable_duplicate_read_guard: true
