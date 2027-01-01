@@ -129,9 +129,9 @@ struct Cli {
     #[arg(long = "cwd")]
     cwd: Option<PathBuf>,
 
-    /// Maximum turns per prompt.
-    #[arg(long = "max-steps", default_value_t = 200)]
-    max_steps: usize,
+    /// Optional maximum steps per prompt (omit or pass 0 for unlimited).
+    #[arg(long = "max-steps")]
+    max_steps: Option<usize>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -441,6 +441,11 @@ async fn main() -> Result<()> {
         if let Some((h1, h2)) = json_printer {
             let _ = h1.await;
             let _ = h2.await;
+        }
+        if let Ok(ref rep) = report
+            && let Some(limit) = rep.step_limit_reached
+        {
+            eprintln!("[step-limit] Reached max steps ({limit})");
         }
 
         if let (Ok(_), Some(spec_opt)) = (&report, &cli.eval_spec) {

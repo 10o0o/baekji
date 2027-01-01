@@ -71,6 +71,7 @@ pub struct KernelTelemetry {
 pub struct KernelRunReport {
     pub final_text: String,
     pub stop_reason: StopReason,
+    pub step_limit_reached: Option<usize>,
     pub usage: TokenUsage,
     pub active_model: ModelRef,
     pub telemetry: KernelTelemetry,
@@ -105,7 +106,7 @@ pub struct AgentKernel {
     pub(crate) hook_runner: HookRunner,
     skills: SkillIndex,
     pub(crate) telemetry: KernelTelemetry,
-    max_steps: usize,
+    max_steps: Option<usize>,
     provider_configured: bool,
     supports_vision: bool,
     context_budget_tokens: u64,
@@ -240,7 +241,7 @@ impl AgentKernel {
             hook_runner,
             skills,
             telemetry: KernelTelemetry::default(),
-            max_steps: 200,
+            max_steps: None,
             provider_configured: true,
             supports_vision,
             context_budget_tokens: 180_000,
@@ -249,8 +250,13 @@ impl AgentKernel {
         })
     }
 
-    pub fn set_max_steps(&mut self, max_steps: usize) {
-        self.max_steps = max_steps.max(1);
+    /// Configures an optional per-prompt step ceiling (`None` or `Some(0)` = unlimited).
+    pub fn set_max_steps(&mut self, max_steps: Option<usize>) {
+        self.max_steps = max_steps.filter(|&n| n > 0);
+    }
+
+    pub fn max_steps(&self) -> Option<usize> {
+        self.max_steps
     }
 
     pub fn cwd(&self) -> &Path {
@@ -731,14 +737,22 @@ impl AgentKernel {
             });
         }
 
-        let nudge_step = if self.max_steps >= 10 {
-            Some((self.max_steps * 85) / 100)
-        } else {
-            None
-        };
+        let nudge_step = self
+            .max_steps
+            .filter(|&limit| limit >= 10)
+            .map(|limit| (limit * 85) / 100);
         let mut convergence_nudged = false;
+        let mut step_limit_reached = None;
 
-        for step_idx in 0..self.max_steps {
+        for step_idx in 0usize.. {
+            if let Some(limit) = self.max_steps
+                && step_idx >= limit
+            {
+                if last_stop == StopReason::ToolUse {
+                    step_limit_reached = Some(limit);
+                }
+                break;
+            }
             if cancel.is_cancelled() {
                 last_stop = StopReason::Aborted;
                 break;
@@ -748,17 +762,15 @@ impl AgentKernel {
             self.ingest_completed_bg_jobs(&delta_tx, json_tx.as_ref())
                 .await?;
 
-            // One-shot convergence nudge at 85% of step budget so long investigations pivot cleanly
-            // into editing and end-to-end verification before hitting `max_steps`.
+            // One-shot convergence nudge at 85% of an explicitly configured `max_steps` budget.
             if !convergence_nudged
-                && let Some(threshold_step) = nudge_step
+                && let (Some(limit), Some(threshold_step)) = (self.max_steps, nudge_step)
                 && step_idx >= threshold_step
             {
                 convergence_nudged = true;
-                let remaining = self.max_steps.saturating_sub(step_idx);
+                let remaining = limit.saturating_sub(step_idx);
                 let nudge = format!(
-                    "[step budget notice] You have used {step_idx}/{} steps ({remaining} steps remaining). Stop broad exploration now, apply your minimal fix, verify end-to-end, and conclude.",
-                    self.max_steps
+                    "[step budget notice] You have used {step_idx}/{limit} steps ({remaining} steps remaining). Stop broad exploration now, apply your minimal fix, verify end-to-end, and conclude."
                 );
                 let _ = delta_tx.send(StreamDelta::Status(nudge.clone()));
                 self.session
@@ -945,6 +957,7 @@ impl AgentKernel {
         Ok(KernelRunReport {
             final_text,
             stop_reason: last_stop,
+            step_limit_reached,
             usage: run_usage,
             active_model: self.active_model.clone(),
             telemetry: self.telemetry(),
@@ -2230,7 +2243,7 @@ mod tests {
 
         let provider = Arc::new(ScriptedProvider::new(scripted));
         let mut kernel = build_test_kernel(tmp.path(), HarnessConfig::default(), provider.clone());
-        kernel.set_max_steps(20); // 85% = step_idx 17
+        kernel.set_max_steps(Some(20)); // 85% = step_idx 17
 
         let (dtx, _drx) = mpsc::unbounded_channel();
         let rep = kernel
@@ -2238,6 +2251,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rep.final_text, "done");
+        assert_eq!(rep.step_limit_reached, None);
 
         let nudges: Vec<_> = kernel
             .session()
@@ -2247,6 +2261,80 @@ mod tests {
             .collect();
         assert_eq!(nudges.len(), 1, "nudge must fire exactly once");
         assert!(nudges[0].plain_text().contains("17/20"));
+    }
+
+    #[tokio::test]
+    async fn default_unlimited_steps_exceeds_200_without_nudge_and_explicit_cap_reports_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut scripted = Vec::new();
+        for i in 0..205 {
+            scripted.push(Ok(mk_turn(
+                vec![ContentBlock::ToolCall {
+                    id: format!("u{i}"),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "true" }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                StopReason::ToolUse,
+            )));
+        }
+        scripted.push(Ok(mk_turn(
+            vec![ContentBlock::text("finished-206")],
+            StopReason::Stop,
+        )));
+
+        let provider = Arc::new(ScriptedProvider::new(scripted));
+        let mut kernel = build_test_kernel(tmp.path(), HarnessConfig::default(), provider);
+        assert_eq!(kernel.max_steps(), None);
+        kernel.set_max_steps(Some(0));
+        assert_eq!(kernel.max_steps(), None, "0 must normalize to unlimited");
+
+        let (dtx, _drx) = mpsc::unbounded_channel();
+        let rep = kernel
+            .run_prompt("long task", dtx, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(rep.final_text, "finished-206");
+        assert_eq!(rep.telemetry.steps, 206);
+        assert_eq!(rep.step_limit_reached, None);
+        assert!(
+            kernel
+                .session()
+                .active_messages()
+                .iter()
+                .all(|m| m.custom_type.as_deref() != Some("step_budget_nudge")),
+            "unlimited mode must never inject step_budget_nudge"
+        );
+
+        // Explicit cap pauses cleanly with step_limit_reached = Some(limit) and exit Ok.
+        let mut capped_turns = Vec::new();
+        for i in 0..5 {
+            capped_turns.push(Ok(mk_turn(
+                vec![ContentBlock::ToolCall {
+                    id: format!("c{i}"),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "true" }),
+                    raw_input: None,
+                    is_custom_grammar: false,
+                }],
+                StopReason::ToolUse,
+            )));
+        }
+        let mut capped_kernel = build_test_kernel(
+            tmp.path(),
+            HarnessConfig::default(),
+            Arc::new(ScriptedProvider::new(capped_turns)),
+        );
+        capped_kernel.set_max_steps(Some(3));
+        let (dtx2, _drx2) = mpsc::unbounded_channel();
+        let capped_rep = capped_kernel
+            .run_prompt("capped", dtx2, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(capped_rep.telemetry.steps, 3);
+        assert_eq!(capped_rep.stop_reason, StopReason::ToolUse);
+        assert_eq!(capped_rep.step_limit_reached, Some(3));
     }
 
     #[test]

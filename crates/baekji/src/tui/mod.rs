@@ -1756,6 +1756,16 @@ async fn run_agent_turn(
     let elapsed = started.elapsed().as_secs_f64();
     match report {
         Ok(rep) => {
+            if let Some(limit) = rep.step_limit_reached {
+                transcript.push_line(Line::from(Span::styled(
+                    format!(
+                        "  ⏸ [step-limit] Reached max steps ({limit}) — send any message to continue"
+                    ),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
             transcript.push_line(format_turn_summary_line(
                 elapsed,
                 rep.telemetry.steps,
@@ -1763,11 +1773,11 @@ async fn run_agent_turn(
                 rep.usage.cache_read,
                 rep.usage.output,
             ));
-            Ok((
-                format!("Done in {elapsed:.1}s ({} steps)", rep.telemetry.steps),
-                rep.final_text,
-                should_quit,
-            ))
+            let status_msg = match rep.step_limit_reached {
+                Some(limit) => format!("Paused at step limit ({limit} steps, {elapsed:.1}s)"),
+                None => format!("Done in {elapsed:.1}s ({} steps)", rep.telemetry.steps),
+            };
+            Ok((status_msg, rep.final_text, should_quit))
         }
         Err(e) => {
             transcript.push_line(Line::from(Span::styled(
