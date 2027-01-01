@@ -353,6 +353,27 @@ cmd_eval() {
     run_agent_browser eval "$@"
 }
 
+resolve_baekji_tmp_dir() {
+    local cur
+    cur="$(pwd -P)"
+    case "$cur" in
+        */.baekji/tmp) printf '%s\n' "$cur" ;;
+        */.baekji)     printf '%s/tmp\n' "$cur" ;;
+        *)             printf '%s/.baekji/tmp\n' "$cur" ;;
+    esac
+}
+
+format_tmp_rel_path() {
+    local filename="$1"
+    local cur
+    cur="$(pwd -P)"
+    case "$cur" in
+        */.baekji/tmp) printf '%s\n' "$filename" ;;
+        */.baekji)     printf 'tmp/%s\n' "$filename" ;;
+        *)             printf '.baekji/tmp/%s\n' "$filename" ;;
+    esac
+}
+
 cmd_shot() {
     require_cmd agent-browser
     validate_port
@@ -378,10 +399,12 @@ cmd_shot() {
         esac
     done
 
-    mkdir -p "$SHOT_DIR"
-    local rel_path="${SHOT_DIR}/${name}.png"
-    local abs_path
-    abs_path="$(pwd -P)/${rel_path}"
+    local tmp_dir filename abs_path rel_path
+    tmp_dir="$(resolve_baekji_tmp_dir)"
+    mkdir -p "$tmp_dir"
+    filename="${name}.png"
+    abs_path="${tmp_dir}/${filename}"
+    rel_path="$(format_tmp_rel_path "$filename")"
 
     agent-browser --cdp "$PORT" screenshot "$abs_path" "${extra_args[@]}" >/dev/null
     [[ -f "$abs_path" ]] || die "screenshot was not created at $rel_path"

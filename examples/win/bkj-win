@@ -26,18 +26,20 @@ Observation Commands (allow):
   windows                List visible top-level Windows windows (0xHWND, pid, process, title, rect)
   status                 Check whether the pinned window is still valid (HWND+PID), plus rect & foreground
   snap [--depth D]       Dump UIA control tree (@u1, @u2, ...) to stdout and save refs.json
-  shot [name]            Capture ONLY the pinned window to `.baekji/tmp/<name>.png` and print relative path
+  shot [name] [--max-edge N]
+                         Capture ONLY the pinned window (auto <=800KB PNG, N: 320-1600) into `.baekji/tmp/`
 
 Control Commands (ask):
   target <0xHWND|pid:N|proc:NAME|substr>
                          Pin a single target window into target.json (errors if multiple match)
   focus                  Restore (if minimized) and foreground the pinned window
   click <@uN>            Invoke UIA pattern (Invoke/Toggle/Select/Expand) or focus-guarded mouse fallback
-  click-xy <rx|0..1> <ry|0..1> [--double|--right]
+  click-xy <rx|0..1> <ry|0..1> [--double|--right] [--repeat N] [--delay-ms M]
                          Click window-relative pixel or 0.0-1.0 ratio coordinate inside pinned window
   fill <@uN> <text>      Fill control via ValuePattern or IME-safe Unicode SendInput (refuses passwords)
   type <text>            Type UTF-16 text into focused pinned window via Unicode SendInput
-  keys <key_or_combo...> Send window-scoped keys (Enter, Ctrl+S, Alt+F4...; blocks OS-global Win+ keys)
+  keys <key_or_combo...> [--repeat N] [--delay-ms M]
+                         Send window-scoped keys (Enter, Ctrl+S, Alt+F4...; blocks OS-global Win+ keys)
   close                  Post graceful WM_CLOSE to the pinned window (never hard-kills)
 
 Environment:
@@ -116,17 +118,55 @@ ensure_compiled() {
     printf '%s\n' "$src_hash" > "$hash_file"
 }
 
+resolve_baekji_tmp_dir() {
+    local cur
+    cur="$(pwd -P)"
+    case "$cur" in
+        */.baekji/tmp) printf '%s\n' "$cur" ;;
+        */.baekji)     printf '%s/tmp\n' "$cur" ;;
+        *)             printf '%s/.baekji/tmp\n' "$cur" ;;
+    esac
+}
+
+format_tmp_rel_path() {
+    local filename="$1"
+    local cur
+    cur="$(pwd -P)"
+    case "$cur" in
+        */.baekji/tmp) printf '%s\n' "$filename" ;;
+        */.baekji)     printf 'tmp/%s\n' "$filename" ;;
+        *)             printf '.baekji/tmp/%s\n' "$filename" ;;
+    esac
+}
+
 cmd_shot() {
     local win_user="$1"
     shift
 
     local name=""
-    if [[ $# -eq 0 ]]; then
+    local max_edge=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --max-edge)
+                [[ $# -ge 2 ]] || die "--max-edge requires an integer (320-1600)"
+                max_edge="$2"
+                [[ "$max_edge" =~ ^[0-9]+$ ]] && (( max_edge >= 320 && max_edge <= 1600 )) \
+                    || die "invalid --max-edge '$max_edge' (expected integer 320-1600)"
+                shift 2
+                ;;
+            -*)
+                die "unknown shot option '$1' (allowed: --max-edge 320..1600)"
+                ;;
+            *)
+                [[ -z "$name" ]] || die "usage: bkj-win shot [name] [--max-edge N]"
+                name="$1"
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "$name" ]]; then
         name="win-$(date +%Y%m%d-%H%M%S)"
-    elif [[ $# -eq 1 && "$1" != -* ]]; then
-        name="$1"
-    else
-        die "usage: bkj-win shot [name] (extra flags are disallowed)"
     fi
 
     name="${name%.png}"
@@ -139,13 +179,20 @@ cmd_shot() {
     local wsl_stage="${wsl_state_dir}/last-shot.png"
     local win_stage="${win_state_dir}\\last-shot.png"
 
-    mkdir -p "$SHOT_DIR"
-    local rel_path="${SHOT_DIR}/${name}.png"
-    local abs_path
-    abs_path="$(pwd -P)/${rel_path}"
+    local tmp_dir filename abs_path rel_path
+    tmp_dir="$(resolve_baekji_tmp_dir)"
+    mkdir -p "$tmp_dir"
+    filename="${name}.png"
+    abs_path="${tmp_dir}/${filename}"
+    rel_path="$(format_tmp_rel_path "$filename")"
+
+    local extra_args=()
+    if [[ -n "$max_edge" ]]; then
+        extra_args=(--max-edge "$max_edge")
+    fi
 
     rm -f "$wsl_stage"
-    "$wsl_exe" --state-dir "$win_state_dir" shot --out "$win_stage" </dev/null
+    "$wsl_exe" --state-dir "$win_state_dir" shot --out "$win_stage" "${extra_args[@]}" </dev/null
     [[ -f "$wsl_stage" ]] || die "window screenshot was not created"
     cp "$wsl_stage" "$abs_path"
     rm -f "$wsl_stage"

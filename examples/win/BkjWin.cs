@@ -47,8 +47,16 @@ namespace BkjWinApp
         private const uint MAPVK_VK_TO_VSC = 0;
 
         private const int KEY_FRAME_HOLD_MS = 35;
-        private const int MAX_SHOT_LONG_EDGE = 1600;
+        private const int MOUSE_HOVER_MS = 16;
+        private const int MOUSE_HOLD_MS = 35;
+        private const int DEFAULT_SHOT_LONG_EDGE = 1600;
+        private const int MIN_SHOT_LONG_EDGE = 320;
+        private const int SOFT_SHOT_BYTES = 800 * 1024;
         private const int MAX_SHOT_BYTES = 4 * 1024 * 1024;
+        private const int MAX_REPEAT_COUNT = 30;
+        private const int MIN_REPEAT_DELAY_MS = 50;
+        private const int MAX_REPEAT_DELAY_MS = 2000;
+        private const int DEFAULT_REPEAT_DELAY_MS = 150;
 
         private const ushort VK_BACK = 0x08;
         private const ushort VK_TAB = 0x09;
@@ -1303,7 +1311,7 @@ namespace BkjWinApp
             err = null;
             if (GetForegroundWindow() != expectedHwnd)
             {
-                err = String.Format("aborted click: pinned window {0} lost foreground right before input", FormatHwnd(expectedHwnd));
+                err = String.Format("aborted click: pinned window {0} lost foreground right before move", FormatHwnd(expectedHwnd));
                 return false;
             }
 
@@ -1328,44 +1336,56 @@ namespace BkjWinApp
             uint upFlag = rightClick ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
 
             int cbSize = Marshal.SizeOf(typeof(INPUT));
-            INPUT[] moveAndClick = new INPUT[3];
-            moveAndClick[0].type = INPUT_MOUSE;
-            moveAndClick[0].u.mi.dx = normX;
-            moveAndClick[0].u.mi.dy = normY;
-            moveAndClick[0].u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            INPUT[] moveArr = new INPUT[1];
+            moveArr[0].type = INPUT_MOUSE;
+            moveArr[0].u.mi.dx = normX;
+            moveArr[0].u.mi.dy = normY;
+            moveArr[0].u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
 
-            moveAndClick[1].type = INPUT_MOUSE;
-            moveAndClick[1].u.mi.dx = normX;
-            moveAndClick[1].u.mi.dy = normY;
-            moveAndClick[1].u.mi.dwFlags = downFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            INPUT[] downArr = new INPUT[1];
+            downArr[0].type = INPUT_MOUSE;
+            downArr[0].u.mi.dx = normX;
+            downArr[0].u.mi.dy = normY;
+            downArr[0].u.mi.dwFlags = downFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
 
-            moveAndClick[2].type = INPUT_MOUSE;
-            moveAndClick[2].u.mi.dx = normX;
-            moveAndClick[2].u.mi.dy = normY;
-            moveAndClick[2].u.mi.dwFlags = upFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            INPUT[] upArr = new INPUT[1];
+            upArr[0].type = INPUT_MOUSE;
+            upArr[0].u.mi.dx = normX;
+            upArr[0].u.mi.dy = normY;
+            upArr[0].u.mi.dwFlags = upFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
 
-            uint sent = SendInput((uint)moveAndClick.Length, moveAndClick, cbSize);
-            if (sent != (uint)moveAndClick.Length)
+            // Step 1: Move cursor and wait ~1 frame (16ms) so game hover/hit-test registers.
+            if (SendInput(1, moveArr, cbSize) != 1)
             {
-                err = String.Format("SendInput mouse click failed (sent={0}, win32err={1})", sent, Marshal.GetLastWin32Error());
+                err = String.Format("SendInput mouse move failed (win32err={0})", Marshal.GetLastWin32Error());
                 return false;
             }
+            Thread.Sleep(MOUSE_HOVER_MS);
 
-            if (doubleClick)
+            // Step 2: Re-verify foreground right before pressing button, hold 35ms, then always release UP.
+            int clicks = doubleClick ? 2 : 1;
+            for (int c = 0; c < clicks; c++)
             {
-                Thread.Sleep(40);
+                if (c > 0)
+                {
+                    Thread.Sleep(45);
+                }
                 if (GetForegroundWindow() != expectedHwnd)
                 {
-                    err = "aborted second click of double-click: pinned window lost foreground";
+                    err = String.Format("aborted click ({0}/{1}): pinned window {2} lost foreground before press",
+                        c + 1, clicks, FormatHwnd(expectedHwnd));
                     return false;
                 }
-                INPUT[] secondClick = new INPUT[2];
-                secondClick[0] = moveAndClick[1];
-                secondClick[1] = moveAndClick[2];
-                uint sent2 = SendInput((uint)secondClick.Length, secondClick, cbSize);
-                if (sent2 != (uint)secondClick.Length)
+                if (SendInput(1, downArr, cbSize) != 1)
                 {
-                    err = String.Format("SendInput second click failed (sent={0}, win32err={1})", sent2, Marshal.GetLastWin32Error());
+                    err = String.Format("SendInput mouse down failed (win32err={0})", Marshal.GetLastWin32Error());
+                    return false;
+                }
+                Thread.Sleep(MOUSE_HOLD_MS);
+                // Always send UP unconditionally so the mouse button never stays stuck down.
+                if (SendInput(1, upArr, cbSize) != 1)
+                {
+                    err = String.Format("SendInput mouse up failed (win32err={0})", Marshal.GetLastWin32Error());
                     return false;
                 }
             }
@@ -1504,23 +1524,57 @@ namespace BkjWinApp
 
         private static int CmdClickXy(List<string> args)
         {
-            if (args.Count < 2 || args.Count > 3)
+            if (args.Count < 2)
             {
-                Console.Error.WriteLine("bkj-win: usage: bkj-win click-xy <rel_x|0.0..1.0> <rel_y|0.0..1.0> [--double|--right]");
+                Console.Error.WriteLine("bkj-win: usage: bkj-win click-xy <rel_x|0.0..1.0> <rel_y|0.0..1.0> [--double|--right] [--repeat N] [--delay-ms M]");
                 return 1;
             }
 
             bool doubleClick = false;
             bool rightClick = false;
-            if (args.Count == 3)
+            int repeat = 1;
+            int delayMs = DEFAULT_REPEAT_DELAY_MS;
+
+            for (int i = 2; i < args.Count; i++)
             {
-                if (args[2] == "--double") doubleClick = true;
-                else if (args[2] == "--right") rightClick = true;
+                if (args[i] == "--double")
+                {
+                    doubleClick = true;
+                }
+                else if (args[i] == "--right")
+                {
+                    rightClick = true;
+                }
+                else if (args[i] == "--repeat")
+                {
+                    if (i + 1 >= args.Count || !int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out repeat)
+                        || repeat < 1 || repeat > MAX_REPEAT_COUNT)
+                    {
+                        Console.Error.WriteLine(String.Format("bkj-win: invalid --repeat (expected integer 1-{0})", MAX_REPEAT_COUNT));
+                        return 1;
+                    }
+                }
+                else if (args[i] == "--delay-ms")
+                {
+                    if (i + 1 >= args.Count || !int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out delayMs)
+                        || delayMs < MIN_REPEAT_DELAY_MS || delayMs > MAX_REPEAT_DELAY_MS)
+                    {
+                        Console.Error.WriteLine(String.Format("bkj-win: invalid --delay-ms (expected integer {0}-{1})",
+                            MIN_REPEAT_DELAY_MS, MAX_REPEAT_DELAY_MS));
+                        return 1;
+                    }
+                }
                 else
                 {
-                    Console.Error.WriteLine(String.Format("bkj-win: unknown click-xy option '{0}' (allowed: --double, --right)", args[2]));
+                    Console.Error.WriteLine(String.Format("bkj-win: unknown click-xy option '{0}' (allowed: --double, --right, --repeat N, --delay-ms M)", args[i]));
                     return 1;
                 }
+            }
+
+            if (doubleClick && rightClick)
+            {
+                Console.Error.WriteLine("bkj-win: --double and --right cannot be combined");
+                return 1;
             }
 
             IntPtr hwnd;
@@ -1559,28 +1613,52 @@ namespace BkjWinApp
                 return 1;
             }
 
-            // Re-read window rect in case restore/focus moved it, and re-resolve bounds.
-            live = InspectWindow(hwnd);
-            if (live == null
-                || !TryParseCoordToken(args[0], live.W, "rel_x", out relX, out coordErr)
-                || !TryParseCoordToken(args[1], live.H, "rel_y", out relY, out coordErr))
+            int lastAbsX = 0;
+            int lastAbsY = 0;
+            for (int rep = 0; rep < repeat; rep++)
             {
-                Console.Error.WriteLine("bkj-win: window bounds changed and target coordinate is now out of range");
-                return 1;
+                if (rep > 0)
+                {
+                    Thread.Sleep(delayMs);
+                }
+                if (GetForegroundWindow() != hwnd)
+                {
+                    Console.Error.WriteLine(String.Format(
+                        "bkj-win: aborted click-xy at repeat {0}/{1}: pinned window {2} lost foreground",
+                        rep + 1, repeat, FormatHwnd(hwnd)));
+                    return 1;
+                }
+
+                live = InspectWindow(hwnd);
+                if (live == null
+                    || !TryParseCoordToken(args[0], live.W, "rel_x", out relX, out coordErr)
+                    || !TryParseCoordToken(args[1], live.H, "rel_y", out relY, out coordErr))
+                {
+                    Console.Error.WriteLine("bkj-win: window bounds changed and target coordinate is now out of range");
+                    return 1;
+                }
+
+                lastAbsX = live.X + relX;
+                lastAbsY = live.Y + relY;
+                string clickErr;
+                if (!SendVirtualDeskClick(hwnd, lastAbsX, lastAbsY, rightClick, doubleClick, out clickErr))
+                {
+                    Console.Error.WriteLine("bkj-win: " + clickErr);
+                    return 1;
+                }
             }
 
-            int absX = live.X + relX;
-            int absY = live.Y + relY;
-            string clickErr;
-            if (!SendVirtualDeskClick(hwnd, absX, absY, rightClick, doubleClick, out clickErr))
+            string suffix = doubleClick ? " [double]" : (rightClick ? " [right]" : "");
+            if (repeat > 1)
             {
-                Console.Error.WriteLine("bkj-win: " + clickErr);
-                return 1;
+                Console.WriteLine(String.Format("Clicked rel=({0},{1}) abs=({2},{3}){4} (repeat={5}, delay={6}ms)",
+                    relX, relY, lastAbsX, lastAbsY, suffix, repeat, delayMs));
             }
-
-            Console.WriteLine(String.Format("Clicked rel=({0},{1}) abs=({2},{3}){4}",
-                relX, relY, absX, absY,
-                doubleClick ? " [double]" : (rightClick ? " [right]" : "")));
+            else
+            {
+                Console.WriteLine(String.Format("Clicked rel=({0},{1}) abs=({2},{3}){4}",
+                    relX, relY, lastAbsX, lastAbsY, suffix));
+            }
             return 0;
         }
 
@@ -2048,17 +2126,58 @@ namespace BkjWinApp
         {
             if (args.Count == 0)
             {
-                Console.Error.WriteLine("bkj-win: usage: bkj-win keys <key_or_combo...>");
+                Console.Error.WriteLine("bkj-win: usage: bkj-win keys <key_or_combo...> [--repeat N] [--delay-ms M]");
+                return 1;
+            }
+
+            int repeat = 1;
+            int delayMs = DEFAULT_REPEAT_DELAY_MS;
+            List<string> keyTokens = new List<string>();
+            for (int i = 0; i < args.Count; i++)
+            {
+                if (args[i] == "--repeat")
+                {
+                    if (i + 1 >= args.Count || !int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out repeat)
+                        || repeat < 1 || repeat > MAX_REPEAT_COUNT)
+                    {
+                        Console.Error.WriteLine(String.Format("bkj-win: invalid --repeat (expected integer 1-{0})", MAX_REPEAT_COUNT));
+                        return 1;
+                    }
+                }
+                else if (args[i] == "--delay-ms")
+                {
+                    if (i + 1 >= args.Count || !int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out delayMs)
+                        || delayMs < MIN_REPEAT_DELAY_MS || delayMs > MAX_REPEAT_DELAY_MS)
+                    {
+                        Console.Error.WriteLine(String.Format("bkj-win: invalid --delay-ms (expected integer {0}-{1})",
+                            MIN_REPEAT_DELAY_MS, MAX_REPEAT_DELAY_MS));
+                        return 1;
+                    }
+                }
+                else if (args[i].StartsWith("-"))
+                {
+                    Console.Error.WriteLine(String.Format("bkj-win: unknown keys option '{0}' (allowed: --repeat N, --delay-ms M)", args[i]));
+                    return 1;
+                }
+                else
+                {
+                    keyTokens.Add(args[i]);
+                }
+            }
+
+            if (keyTokens.Count == 0)
+            {
+                Console.Error.WriteLine("bkj-win: keys requires at least one key token");
                 return 1;
             }
 
             // Validate every key token BEFORE focusing or sending anything.
-            List<KeySpec> specs = new List<KeySpec>(args.Count);
-            for (int i = 0; i < args.Count; i++)
+            List<KeySpec> specs = new List<KeySpec>(keyTokens.Count);
+            for (int i = 0; i < keyTokens.Count; i++)
             {
                 KeySpec spec;
                 string parseErr;
-                if (!TryParseKeyToken(args[i], out spec, out parseErr))
+                if (!TryParseKeyToken(keyTokens[i], out spec, out parseErr))
                 {
                     Console.Error.WriteLine("bkj-win: " + parseErr);
                     return 1;
@@ -2084,21 +2203,44 @@ namespace BkjWinApp
                 return 1;
             }
 
-            for (int i = 0; i < specs.Count; i++)
+            for (int rep = 0; rep < repeat; rep++)
             {
-                string sendErr;
-                if (!SendKeySpec(hwnd, specs[i], out sendErr))
+                if (rep > 0)
                 {
-                    Console.Error.WriteLine("bkj-win: " + sendErr);
+                    Thread.Sleep(delayMs);
+                }
+                if (GetForegroundWindow() != hwnd)
+                {
+                    Console.Error.WriteLine(String.Format(
+                        "bkj-win: aborted keys at repeat {0}/{1}: pinned window {2} lost foreground",
+                        rep + 1, repeat, FormatHwnd(hwnd)));
                     return 1;
                 }
-                if (i + 1 < specs.Count)
+
+                for (int i = 0; i < specs.Count; i++)
                 {
-                    Thread.Sleep(30);
+                    string sendErr;
+                    if (!SendKeySpec(hwnd, specs[i], out sendErr))
+                    {
+                        Console.Error.WriteLine("bkj-win: " + sendErr);
+                        return 1;
+                    }
+                    if (i + 1 < specs.Count)
+                    {
+                        Thread.Sleep(30);
+                    }
                 }
             }
 
-            Console.WriteLine("Sent keys: " + String.Join(" ", args.ToArray()));
+            if (repeat > 1)
+            {
+                Console.WriteLine(String.Format("Sent keys: {0} (repeat={1}, delay={2}ms)",
+                    String.Join(" ", keyTokens.ToArray()), repeat, delayMs));
+            }
+            else
+            {
+                Console.WriteLine("Sent keys: " + String.Join(" ", keyTokens.ToArray()));
+            }
             return 0;
         }
 
@@ -2152,18 +2294,23 @@ namespace BkjWinApp
             return true;
         }
 
-        private static Bitmap ResizeBitmapFit(Bitmap src, int maxLongEdge)
+        private static Bitmap ResizeBitmapFit(Bitmap src, int maxLongEdge, bool force24bpp)
         {
             int w = src.Width;
             int h = src.Height;
             int longest = Math.Max(w, h);
-            if (longest <= maxLongEdge)
+            int newW = w;
+            int newH = h;
+            if (longest > maxLongEdge)
+            {
+                double scale = (double)maxLongEdge / (double)longest;
+                newW = Math.Max(1, (int)Math.Round(w * scale));
+                newH = Math.Max(1, (int)Math.Round(h * scale));
+            }
+            else if (!force24bpp)
             {
                 return null;
             }
-            double scale = (double)maxLongEdge / (double)longest;
-            int newW = Math.Max(1, (int)Math.Round(w * scale));
-            int newH = Math.Max(1, (int)Math.Round(h * scale));
 
             Bitmap dst = new Bitmap(newW, newH, PixelFormat.Format24bppRgb);
             using (Graphics g = Graphics.FromImage(dst))
@@ -2186,7 +2333,7 @@ namespace BkjWinApp
             }
         }
 
-        private static void SaveBoundedPng(Bitmap src, string outPath)
+        private static void SaveBoundedPng(Bitmap src, string outPath, int requestedMaxEdge)
         {
             string parent = Path.GetDirectoryName(outPath);
             if (!String.IsNullOrEmpty(parent))
@@ -2194,57 +2341,79 @@ namespace BkjWinApp
                 Directory.CreateDirectory(parent);
             }
 
-            // Cap long edge to <=1600px and PNG size to <=4MB so baekji's 5MB `read` limit is never exceeded.
-            int[] edgeBudgets = new int[] { MAX_SHOT_LONG_EDGE, 1280, 1024, 800 };
-            byte[] pngBytes = null;
-
-            if (Math.Max(src.Width, src.Height) <= MAX_SHOT_LONG_EDGE)
+            // Build descending edge ladder starting from requestedMaxEdge down to 640px (or requestedMaxEdge if smaller).
+            // Aims for <= 800 KB soft target so full-color 3D/game PNGs stay lightweight without Python resize,
+            // while never exceeding the 4 MB hard ceiling (below baekji's 5 MB `read` cap).
+            int[] defaults = new int[] { 1600, 1280, 1024, 800, 640 };
+            List<int> ladder = new List<int>();
+            ladder.Add(requestedMaxEdge);
+            for (int i = 0; i < defaults.Length; i++)
             {
-                pngBytes = EncodePngBytes(src);
-                if (pngBytes.Length <= MAX_SHOT_BYTES)
+                if (defaults[i] < requestedMaxEdge && !ladder.Contains(defaults[i]))
                 {
-                    File.WriteAllBytes(outPath, pngBytes);
+                    ladder.Add(defaults[i]);
+                }
+            }
+
+            byte[] bestBytes = null;
+            for (int i = 0; i < ladder.Count; i++)
+            {
+                int edge = ladder[i];
+                Bitmap candidate = ResizeBitmapFit(src, edge, true);
+                byte[] bytes;
+                if (candidate != null)
+                {
+                    using (candidate)
+                    {
+                        bytes = EncodePngBytes(candidate);
+                    }
+                }
+                else
+                {
+                    bytes = EncodePngBytes(src);
+                }
+
+                bestBytes = bytes;
+                if (bytes.Length <= SOFT_SHOT_BYTES)
+                {
+                    File.WriteAllBytes(outPath, bytes);
                     return;
                 }
             }
 
-            for (int i = 0; i < edgeBudgets.Length; i++)
+            if (bestBytes != null && bestBytes.Length <= MAX_SHOT_BYTES)
             {
-                int edge = edgeBudgets[i];
-                Bitmap resized = ResizeBitmapFit(src, edge);
-                if (resized == null)
-                {
-                    continue;
-                }
-                using (resized)
-                {
-                    pngBytes = EncodePngBytes(resized);
-                    if (pngBytes.Length <= MAX_SHOT_BYTES || i == edgeBudgets.Length - 1)
-                    {
-                        File.WriteAllBytes(outPath, pngBytes);
-                        return;
-                    }
-                }
+                File.WriteAllBytes(outPath, bestBytes);
+                return;
             }
 
-            if (pngBytes != null)
+            // Extreme fallback if even 640px exceeded 4 MB.
+            using (Bitmap tiny = ResizeBitmapFit(src, MIN_SHOT_LONG_EDGE, true))
             {
-                File.WriteAllBytes(outPath, pngBytes);
-            }
-            else
-            {
-                src.Save(outPath, ImageFormat.Png);
+                File.WriteAllBytes(outPath, EncodePngBytes(tiny));
             }
         }
 
         private static int CmdShot(List<string> args)
         {
             string outPath = null;
+            int maxEdge = DEFAULT_SHOT_LONG_EDGE;
             for (int i = 0; i < args.Count; i++)
             {
                 if (args[i] == "--out" && i + 1 < args.Count)
                 {
                     outPath = args[++i];
+                }
+                else if (args[i] == "--max-edge")
+                {
+                    if (i + 1 >= args.Count
+                        || !int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out maxEdge)
+                        || maxEdge < MIN_SHOT_LONG_EDGE || maxEdge > DEFAULT_SHOT_LONG_EDGE)
+                    {
+                        Console.Error.WriteLine(String.Format("bkj-win: invalid --max-edge (expected integer {0}-{1})",
+                            MIN_SHOT_LONG_EDGE, DEFAULT_SHOT_LONG_EDGE));
+                        return 1;
+                    }
                 }
                 else
                 {
@@ -2300,7 +2469,7 @@ namespace BkjWinApp
                     }
                 }
 
-                SaveBoundedPng(bmp, outPath);
+                SaveBoundedPng(bmp, outPath, maxEdge);
             }
 
             return 0;

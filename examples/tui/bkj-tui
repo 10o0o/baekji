@@ -34,9 +34,20 @@ require_tmux() {
     [[ -x "$TMUX_BIN" ]] || die "required binary not found: $TMUX_BIN"
 }
 
+resolve_baekji_tmp_dir() {
+    local cur
+    cur="$(pwd -P)"
+    case "$cur" in
+        */.baekji/tmp) printf '%s\n' "$cur" ;;
+        */.baekji)     printf '%s/tmp\n' "$cur" ;;
+        *)             printf '%s/.baekji/tmp\n' "$cur" ;;
+    esac
+}
+
 socket_path() {
-    local sock
-    sock="$(pwd -P)/${SOCK_DIR_REL}/tmux.sock"
+    local tmp_dir sock
+    tmp_dir="$(resolve_baekji_tmp_dir)"
+    sock="${tmp_dir}/tmux.sock"
     (( ${#sock} < 104 )) || die "workspace socket path too long (${#sock} >= 104 bytes): $sock"
     printf '%s\n' "$sock"
 }
