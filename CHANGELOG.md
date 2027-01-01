@@ -3,6 +3,25 @@
 All notable changes to `baekji` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0] - 2027-01-01
+
+### Added
+- 3-tier `AGENTS.md` instruction loader (global, repository root, and active path) with independent budget and fair allocation, plus `/context` and `baekji doctor` inspection.
+- `/new` command with full kernel session reset, and automatic per-session provider, model, and thinking effort restoration on `/resume` and `baekji -c`.
+- Full-timeline session restore in TUI with compact 1-line tool cards and an incremental line-wrapping cache.
+- Interactive right-side TUI scrollbar with click-to-jump and drag scrolling, effective context ceiling display, and automatic compaction notifications.
+- Wire-level `tool_image` epoch masking and a cleanroom zero-token skill index.
+- Optional companion wrappers and on-demand skills under `examples/`: `bkj-web` (WSL2 Windows Chrome CDP), `bkj-tui` (workspace-isolated `tmux` REPL/TUI controller), and `bkj-win` (Windows `csc.exe` + UIA single-window controller with scancode input, proportional coordinates, and auto-scaled screenshots).
+
+### Changed
+- Removed the implicit default 200-step cap so long-running tasks run to completion by default, while explicit `--max-steps` pauses cleanly with a resume banner.
+- Improved custom provider default thinking effort handling.
+- Updated benchmark tables and SVG charts in `README.md` / `README.ko.md` with official Harbor 0.32.0 `Terminal-Bench 2.1 Verified Full-89` (DeepSeek), `Hard-30` (GPT-6.2), and `Terminal-Bench 4.1 CPU-Only` early checkpoint (GPT-6.3 Astra) results.
+
+### Fixed
+- Prevented `Ctrl+Shift+C` copy from cancelling active streaming responses and refined Kitty keyboard protocol and toast UX.
+- Stabilized `bkj-win`, `bkj-web`, and `bkj-tui` wrappers (mouse click frame-hold, `.baekji/tmp` nesting guard, lighter screenshots, and repeated input support).
+
 ## [0.0.7] - 2026-12-31
 
 ### Added
@@ -74,6 +93,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - Initial public release of `baekji`: five-crate Rust workspace (`baekji-protocol`, `baekji-providers`, `baekji-tools`, `baekji-core`, `baekji`).
 - Four core tools (`read`, in-process `grep`, stateless `bash`, 4-pass fuzzy `apply_patch`), native OpenAI Responses / Chat Completions / Anthropic Messages wires, branching `.jsonl` sessions, `/undo` and `/rewind` checkpoints, and zero-token shell hooks.
 
+[0.1.0]: https://github.com/10o0o/baekji/compare/v0.0.7...v0.1.0
 [0.0.7]: https://github.com/10o0o/baekji/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/10o0o/baekji/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/10o0o/baekji/compare/v0.0.4...v0.0.5

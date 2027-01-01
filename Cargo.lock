@@ -149,7 +149,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "baekji"
-version = "0.0.7"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "baekji-core",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "baekji-core"
-version = "0.0.7"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "baekji-protocol"
-version = "0.0.7"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "baekji-providers"
-version = "0.0.7"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "baekji-tools"
-version = "0.0.7"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "baekji-protocol",

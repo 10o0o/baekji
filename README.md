@@ -187,7 +187,7 @@ Run `/connect` inside the TUI, or export standard API key environment variables:
 
 ### Custom Providers & Coding Plan Subscriptions
 
-Any OpenAI- or Anthropic-compatible provider (including flat-rate coding plans such as Z.ai GLM Coding Plan, Kimi For Coding, and MiniMax Coding Plan, DeepSeek direct API, or internal gateways) can be declared under `providers:` in `~/.config/baekji/harness.yaml` without touching code:
+Custom providers (including flat-rate coding plans such as Z.ai GLM Coding Plan, Kimi For Coding, and MiniMax Coding Plan, DeepSeek direct API, or internal OpenAI/Anthropic-compatible gateways) can be declared under `providers:` in `~/.config/baekji/harness.yaml` without touching code:
 
 ```yaml
 schema_version: 1
@@ -213,7 +213,8 @@ Once declared, run `/connect zai-coding` (or export `ZAI_API_KEY`), switch via `
 | `@path/to/file[:start-end]` | Attach a workspace file or line range safely |
 | `Alt+V` / `Ctrl+V` / `/paste-image` | Paste a clipboard image as an inline `[Image #N]` pill |
 | `/undo` / `/rewind` / `Esc Esc` | Undo the last edit, or rewind both conversation and files |
-| `/fork` / `/tree` / `/resume` | Branch or resume `.jsonl` conversation trees |
+| `/new` / `/fork` / `/tree` / `/resume` | Start fresh, branch, or resume `.jsonl` conversation trees (restores model and thinking) |
+| `/context` | Inspect loaded `AGENTS.md` instruction tiers and active context budget |
 | `/review` | Read-only diff review with the active model |
 | `/hooks` | Show active `pre_tool` and `post_edit` shell hooks |
 | `/permissions [allow\|ask\|deny\|remove\|reset]` | Inspect or edit OS sandbox and `permissions.yaml` rules (`--local` for per-repo) |
