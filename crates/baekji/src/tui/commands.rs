@@ -1,7 +1,7 @@
 use crate::tui::catalog::ModelCatalog;
 use crate::tui::input::InputBuffer;
 use crate::tui::render::format_git_diff_lines;
-use crate::tui::sessions::{discover_recent_sessions, render_restored_messages, sessions_root_dir};
+use crate::tui::sessions::{discover_recent_sessions, render_restored_session, sessions_root_dir};
 use crate::tui::viewport::{InlineTerminal, ScreenState, Transcript, theme};
 use anyhow::Result;
 use baekji_core::AgentKernel;
@@ -655,8 +655,13 @@ pub async fn handle_slash_command(
                                     Style::default().fg(Color::Yellow),
                                 )));
                             }
-                            transcript.push_lines(render_restored_messages(
-                                &kernel.session().active_messages(),
+                            let max_w = terminal
+                                .size()
+                                .ok()
+                                .map(|sz| sz.width.saturating_sub(8) as usize);
+                            transcript.push_lines(render_restored_session(
+                                &kernel.session().active_branch_entries(),
+                                max_w,
                             ));
                             transcript.scroll_to_bottom();
                             Ok(SlashOutcome::Note(format!(

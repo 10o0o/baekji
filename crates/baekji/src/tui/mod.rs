@@ -39,7 +39,7 @@ use render::{
     MarkdownStreamRenderer, format_thinking_lines, format_tool_end_lines, format_turn_summary_line,
     format_user_message_lines, indent_assistant_lines,
 };
-use sessions::{history_file_path, render_restored_messages};
+use sessions::{history_file_path, render_restored_session};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::process::Command;
@@ -208,17 +208,23 @@ async fn tui_loop(
     let repo_loc = detect_repo_location(kernel.cwd());
     push_welcome_card(&mut transcript, kernel, auth_store, &catalog, &repo_loc);
 
+    let existing_entries = kernel.session().active_branch_entries();
     let existing_msgs = kernel.session().active_messages();
     if !existing_msgs.is_empty() {
+        let max_w = terminal
+            .size()
+            .ok()
+            .map(|sz| sz.width.saturating_sub(8) as usize);
         transcript.push_line(Line::from(Span::styled(
             format!(
-                "  ↺ resumed session {} ({} messages)",
+                "  ↺ resumed session {} ({} messages · {})",
                 &kernel.session().session_id()[..kernel.session().session_id().len().min(8)],
-                existing_msgs.len()
+                existing_msgs.len(),
+                kernel.active_model().display_with_thinking()
             ),
             Style::default().fg(Color::Green),
         )));
-        transcript.push_lines(render_restored_messages(&existing_msgs));
+        transcript.push_lines(render_restored_session(&existing_entries, max_w));
         transcript.scroll_to_bottom();
         status_note = format!("Resumed ({} msgs)", existing_msgs.len());
     }
@@ -660,6 +666,10 @@ async fn tui_loop(
                             .is_some_and(|t| t.elapsed() <= Duration::from_millis(700));
                         if is_double {
                             last_empty_esc = None;
+                            let max_w = terminal
+                                .size()
+                                .ok()
+                                .map(|sz| sz.width.saturating_sub(8) as usize);
                             status_note = perform_rewind(
                                 kernel,
                                 &mut transcript,
@@ -667,6 +677,7 @@ async fn tui_loop(
                                 auth_store,
                                 &catalog,
                                 &repo_loc,
+                                max_w,
                             )
                             .await?;
                         } else {
@@ -997,9 +1008,14 @@ async fn process_submitted_input(
                 *status_note = format!("Theme: {}", mode.as_str());
             }
             SlashOutcome::RewindLastTurn => {
-                *status_note =
-                    perform_rewind(kernel, transcript, input, auth_store, catalog, repo_loc)
-                        .await?;
+                let max_w = terminal
+                    .size()
+                    .ok()
+                    .map(|sz| sz.width.saturating_sub(8) as usize);
+                *status_note = perform_rewind(
+                    kernel, transcript, input, auth_store, catalog, repo_loc, max_w,
+                )
+                .await?;
             }
             SlashOutcome::NewSession { initial_prompt } => {
                 let had_messages = !kernel.session().active_messages().is_empty();
@@ -2103,12 +2119,13 @@ fn rebuild_transcript_from_session(
     auth: &AuthStore,
     catalog: &ModelCatalog,
     repo_loc: &str,
+    max_width: Option<usize>,
 ) {
     transcript.clear();
     push_welcome_card(transcript, kernel, auth, catalog, repo_loc);
-    let msgs = kernel.session().active_messages();
-    if !msgs.is_empty() {
-        transcript.push_lines(render_restored_messages(&msgs));
+    let entries = kernel.session().active_branch_entries();
+    if !kernel.session().active_messages().is_empty() {
+        transcript.push_lines(render_restored_session(&entries, max_width));
     }
     transcript.scroll_to_bottom();
 }
@@ -2120,10 +2137,11 @@ async fn perform_rewind(
     auth: &AuthStore,
     catalog: &ModelCatalog,
     repo_loc: &str,
+    max_width: Option<usize>,
 ) -> Result<String> {
     match kernel.rewind_last_turn().await? {
         Some((prompt, files)) => {
-            rebuild_transcript_from_session(transcript, kernel, auth, catalog, repo_loc);
+            rebuild_transcript_from_session(transcript, kernel, auth, catalog, repo_loc, max_width);
             input.set_text(&prompt);
             let file_note = if files.is_empty() {
                 "conversation rewound".to_string()

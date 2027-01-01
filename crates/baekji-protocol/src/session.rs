@@ -249,8 +249,9 @@ impl SessionTree {
         None
     }
 
-    /// Reconstructs the linear conversation history from root (or latest CompactionEntry) to current leaf.
-    pub fn active_messages(&self) -> Vec<Message> {
+    /// Returns every entry on the active branch from root to `leaf_id` in chronological order
+    /// (including pre-compaction messages and `Compaction` dividers for full UI replay).
+    pub fn active_branch_entries(&self) -> Vec<&SessionEntry> {
         let mut chain = Vec::new();
         let mut cursor = self.leaf_id.as_deref();
         while let Some(id) = cursor {
@@ -263,6 +264,12 @@ impl SessionTree {
             }
         }
         chain.reverse();
+        chain
+    }
+
+    /// Reconstructs the linear conversation history from root (or latest CompactionEntry) to current leaf.
+    pub fn active_messages(&self) -> Vec<Message> {
+        let chain = self.active_branch_entries();
 
         let start_idx = chain
             .iter()
@@ -420,6 +427,35 @@ mod tests {
             reloaded.active_model_spec().as_deref(),
             Some("openai-codex/gpt-6.2-sol#medium")
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn active_branch_entries_preserves_pre_compaction_history_for_ui_replay() {
+        let dir = std::env::temp_dir().join(format!("ah-sess-branch-{}", Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        let mut tree = SessionTree::create(&path, "/tmp", "openai/gpt-6.2-sol#medium").unwrap();
+        tree.append_message(Message::user("early prompt 1"))
+            .unwrap();
+        tree.append_message(Message::user("early prompt 2"))
+            .unwrap();
+        tree.append_compaction("compacted summary".into(), 2)
+            .unwrap();
+        tree.append_message(Message::user("recent prompt")).unwrap();
+
+        // LLM active_messages starts at Compaction
+        assert_eq!(tree.active_messages().len(), 2);
+        // Full UI branch timeline keeps Header + early messages + Compaction + recent prompt
+        let entries = tree.active_branch_entries();
+        assert_eq!(entries.len(), 5);
+        assert!(matches!(entries[1].kind, SessionEntryKind::Message { .. }));
+        assert!(matches!(
+            entries[3].kind,
+            SessionEntryKind::Compaction {
+                dropped_count: 2,
+                ..
+            }
+        ));
         let _ = fs::remove_dir_all(dir);
     }
 }

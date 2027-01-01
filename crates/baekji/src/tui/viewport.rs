@@ -158,7 +158,7 @@ pub mod theme {
 }
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const MAX_TRANSCRIPT_LINES: usize = 6000;
+const MAX_TRANSCRIPT_LINES: usize = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectionAnchor {
@@ -203,8 +203,14 @@ pub struct Transcript {
     last_scrollbar_area: Rect,
     scrollbar_dragging: bool,
     last_view_start: usize,
-    /// `(plain_text, is_soft_wrap_continuation)` for each wrapped line in the latest render.
+    /// Incremental wrap cache for `lines` so steady-state frames & scrolling stay O(viewport_height).
+    wrapped_cache_width: usize,
+    wrapped_cached_src_len: usize,
+    cached_wrapped_lines: Vec<Line<'static>>,
+    /// `(plain_text, is_soft_wrap_continuation)` for cached wrapped `lines`.
     last_wrapped_plain: Vec<(String, bool)>,
+    /// Transient wrapped plain lines for the live streaming tail (empty when idle).
+    last_live_wrapped_plain: Vec<(String, bool)>,
     selection: Option<TextSelection>,
     /// `(timestamp, col, row, click_count 1..=3)` for double-click word & triple-click line select.
     last_click: Option<(Instant, u16, u16, u8)>,
@@ -230,7 +236,11 @@ impl Transcript {
         self.last_max_scroll = 0;
         self.last_total_visual_rows = 0;
         self.last_view_start = 0;
+        self.wrapped_cache_width = 0;
+        self.wrapped_cached_src_len = 0;
+        self.cached_wrapped_lines.clear();
         self.last_wrapped_plain.clear();
+        self.last_live_wrapped_plain.clear();
         self.last_scrollbar_area = Rect::default();
         self.scrollbar_dragging = false;
         self.selection = None;
@@ -329,14 +339,56 @@ impl Transcript {
         self.selection = None;
     }
 
+    fn wrapped_plain_len(&self) -> usize {
+        self.last_wrapped_plain.len() + self.last_live_wrapped_plain.len()
+    }
+
+    fn wrapped_plain_at(&self, idx: usize) -> Option<&(String, bool)> {
+        if idx < self.last_wrapped_plain.len() {
+            self.last_wrapped_plain.get(idx)
+        } else {
+            self.last_live_wrapped_plain
+                .get(idx - self.last_wrapped_plain.len())
+        }
+    }
+
+    fn sync_wrap_cache(&mut self, width: usize) {
+        if self.wrapped_cache_width != width || self.wrapped_cached_src_len > self.lines.len() {
+            self.cached_wrapped_lines.clear();
+            self.last_wrapped_plain.clear();
+            self.wrapped_cache_width = width;
+            self.wrapped_cached_src_len = 0;
+        }
+        if self.wrapped_cached_src_len < self.lines.len() {
+            let mut chunk: Vec<(Line<'static>, bool)> =
+                Vec::with_capacity(self.lines.len() - self.wrapped_cached_src_len);
+            for line in &self.lines[self.wrapped_cached_src_len..] {
+                wrap_styled_line_tracked(line, width, &mut chunk);
+            }
+            self.cached_wrapped_lines.reserve(chunk.len());
+            self.last_wrapped_plain.reserve(chunk.len());
+            for (wrapped_line, is_cont) in chunk {
+                let plain: String = wrapped_line
+                    .spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect();
+                self.last_wrapped_plain.push((plain, is_cont));
+                self.cached_wrapped_lines.push(wrapped_line);
+            }
+            self.wrapped_cached_src_len = self.lines.len();
+        }
+    }
+
     fn screen_to_anchor(&self, col: u16, row: u16) -> Option<SelectionAnchor> {
-        if self.last_wrapped_plain.is_empty() || self.last_transcript_area.height == 0 {
+        let total = self.wrapped_plain_len();
+        if total == 0 || self.last_transcript_area.height == 0 {
             return None;
         }
         let area = self.last_transcript_area;
         let clamped_row = row.clamp(area.top(), area.bottom().saturating_sub(1));
         let rel_y = (clamped_row - area.top()) as usize;
-        let line_idx = (self.last_view_start + rel_y).min(self.last_wrapped_plain.len() - 1);
+        let line_idx = (self.last_view_start + rel_y).min(total - 1);
         let rel_x = col.saturating_sub(area.left()) as usize;
         Some(SelectionAnchor {
             line_idx,
@@ -370,7 +422,7 @@ impl Transcript {
         match click_count {
             2 => {
                 // Double-click: select word around cursor (auto-copied on mouse-up).
-                if let Some((plain, _)) = self.last_wrapped_plain.get(anchor.line_idx)
+                if let Some((plain, _)) = self.wrapped_plain_at(anchor.line_idx)
                     && let Some((start_col, end_col_inclusive)) =
                         word_bounds_at_display_col(plain, anchor.col)
                 {
@@ -390,16 +442,20 @@ impl Transcript {
             }
             3 => {
                 // Triple-click: select entire logical line (including soft-wrapped continuations).
+                let total = self.wrapped_plain_len();
                 let (mut s_line, mut e_line) = (anchor.line_idx, anchor.line_idx);
-                while s_line > 0 && self.last_wrapped_plain[s_line].1 {
+                while s_line > 0 && self.wrapped_plain_at(s_line).is_some_and(|(_, c)| *c) {
                     s_line -= 1;
                 }
-                while e_line + 1 < self.last_wrapped_plain.len()
-                    && self.last_wrapped_plain[e_line + 1].1
+                while e_line + 1 < total
+                    && self.wrapped_plain_at(e_line + 1).is_some_and(|(_, c)| *c)
                 {
                     e_line += 1;
                 }
-                let end_col = self.last_wrapped_plain[e_line].0.width().saturating_sub(1);
+                let end_col = self
+                    .wrapped_plain_at(e_line)
+                    .map(|(p, _)| p.width().saturating_sub(1))
+                    .unwrap_or(0);
                 self.selection = Some(TextSelection {
                     anchor: SelectionAnchor {
                         line_idx: s_line,
@@ -467,17 +523,20 @@ impl Transcript {
 
     pub fn extract_selected_text(&self) -> Option<String> {
         let sel = self.selection?;
-        if sel.is_empty() || self.last_wrapped_plain.is_empty() {
+        let total = self.wrapped_plain_len();
+        if sel.is_empty() || total == 0 {
             return None;
         }
         let (start, end) = sel.ordered();
-        let last_idx = self.last_wrapped_plain.len() - 1;
+        let last_idx = total - 1;
         let s_line = start.line_idx.min(last_idx);
         let e_line = end.line_idx.min(last_idx);
 
         let mut out = String::new();
         for idx in s_line..=e_line {
-            let (plain, is_cont) = &self.last_wrapped_plain[idx];
+            let Some((plain, is_cont)) = self.wrapped_plain_at(idx) else {
+                break;
+            };
             if idx > s_line && !*is_cont {
                 out.push('\n');
             }
@@ -488,7 +547,11 @@ impl Transcript {
                 usize::MAX
             };
             let slice = slice_by_display_cols(plain, c_start, c_end);
-            if idx == e_line || !self.last_wrapped_plain[idx + 1].1 {
+            let next_is_cont = idx < e_line
+                && self
+                    .wrapped_plain_at(idx + 1)
+                    .is_some_and(|(_, cont)| *cont);
+            if !next_is_cont {
                 out.push_str(slice.trim_end());
             } else {
                 out.push_str(slice);
@@ -501,6 +564,11 @@ impl Transcript {
         if self.lines.len() > MAX_TRANSCRIPT_LINES {
             let excess = self.lines.len() - MAX_TRANSCRIPT_LINES;
             self.lines.drain(..excess);
+            self.wrapped_cache_width = 0;
+            self.wrapped_cached_src_len = 0;
+            self.cached_wrapped_lines.clear();
+            self.last_wrapped_plain.clear();
+            self.last_live_wrapped_plain.clear();
             self.selection = None;
         }
     }
@@ -790,16 +858,14 @@ fn render_transcript(
     let width = text_area.width as usize;
     let height = text_area.height as usize;
 
-    let mut wrapped: Vec<(Line<'static>, bool)> =
-        Vec::with_capacity(transcript.lines.len() + live_preview.len() + 2);
-    for line in &transcript.lines {
-        wrap_styled_line_tracked(line, width, &mut wrapped);
-    }
+    transcript.sync_wrap_cache(width);
+
+    let mut live_wrapped: Vec<(Line<'static>, bool)> = Vec::new();
     if busy {
         for line in live_preview {
             let mut indented = line.clone();
             indented.spans.insert(0, Span::raw("  "));
-            wrap_styled_line_tracked(&indented, width, &mut wrapped);
+            wrap_styled_line_tracked(&indented, width, &mut live_wrapped);
         }
         if !live_tail.is_empty() {
             let live = Line::from(vec![
@@ -807,11 +873,22 @@ fn render_transcript(
                 Span::styled(live_tail.to_string(), Style::default().fg(theme::text())),
                 Span::styled("▍", Style::default().fg(theme::accent())),
             ]);
-            wrap_styled_line_tracked(&live, width, &mut wrapped);
+            wrap_styled_line_tracked(&live, width, &mut live_wrapped);
+        }
+    }
+    transcript.last_live_wrapped_plain.clear();
+    if !live_wrapped.is_empty() {
+        transcript
+            .last_live_wrapped_plain
+            .reserve(live_wrapped.len());
+        for (l, cont) in &live_wrapped {
+            let plain: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            transcript.last_live_wrapped_plain.push((plain, *cont));
         }
     }
 
-    let total_visual_rows = wrapped.len();
+    let base_len = transcript.cached_wrapped_lines.len();
+    let total_visual_rows = base_len + live_wrapped.len();
     // Scroll-lock: when the user has scrolled up to read history, keep the exact lines on screen
     // anchored even as new streaming rows append at the bottom.
     if transcript.scroll_from_bottom > 0 && total_visual_rows > transcript.last_total_visual_rows {
@@ -828,27 +905,21 @@ fn render_transcript(
 
     transcript.last_transcript_area = text_area;
     transcript.last_view_start = scroll_y;
-    transcript.last_wrapped_plain = wrapped
-        .iter()
-        .map(|(l, cont)| {
-            let plain: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-            (plain, *cont)
-        })
-        .collect();
 
     let sel = transcript.selection.filter(|s| !s.is_empty());
-    let slice: Vec<Line<'static>> = wrapped[scroll_y..end]
-        .iter()
-        .enumerate()
-        .map(|(offset, (line, _))| {
-            let abs_idx = scroll_y + offset;
-            if let Some(s) = sel {
-                apply_selection_highlight(line, abs_idx, s)
-            } else {
-                line.clone()
-            }
-        })
-        .collect();
+    let mut slice: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_y));
+    for abs_idx in scroll_y..end {
+        let line = if abs_idx < base_len {
+            &transcript.cached_wrapped_lines[abs_idx]
+        } else {
+            &live_wrapped[abs_idx - base_len].0
+        };
+        if let Some(s) = sel {
+            slice.push(apply_selection_highlight(line, abs_idx, s));
+        } else {
+            slice.push(line.clone());
+        }
+    }
 
     frame.render_widget(Paragraph::new(slice), text_area);
 
@@ -1748,6 +1819,28 @@ mod tests {
         assert!(t.finish_scrollbar_drag());
         assert!(!t.is_scrollbar_dragging());
         assert!(t.finish_selection().is_none());
+    }
+
+    #[test]
+    fn incremental_wrap_cache_appends_without_rewrapping_and_rebuilds_on_resize() {
+        let mut t = Transcript::default();
+        t.push_line(Line::from("short line"));
+        t.push_line(Line::from("1234567890abcdefghij"));
+        t.sync_wrap_cache(10);
+        assert_eq!(t.wrapped_cache_width, 10);
+        assert_eq!(t.wrapped_cached_src_len, 2);
+        assert_eq!(t.cached_wrapped_lines.len(), 3); // 1 + 2 wrapped rows
+
+        // Appending 1 more line only wraps the delta
+        t.push_line(Line::from("tail"));
+        t.sync_wrap_cache(10);
+        assert_eq!(t.wrapped_cached_src_len, 3);
+        assert_eq!(t.cached_wrapped_lines.len(), 4);
+
+        // Resizing to wider width rebuilds cache cleanly
+        t.sync_wrap_cache(40);
+        assert_eq!(t.wrapped_cache_width, 40);
+        assert_eq!(t.cached_wrapped_lines.len(), 3);
     }
 
     #[test]
