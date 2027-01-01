@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# Workspace-isolated tmux wrapper for interactive terminals, REPLs, debuggers, and TUIs.
+# Uses `-f /dev/null` and `-S <workspace>/.baekji/tmp/tmux.sock` so it never interferes
+# with the user's personal tmux server or `~/.tmux.conf`.
+
+set -euo pipefail
+
+TMUX_BIN="/usr/bin/tmux"
+SOCK_DIR_REL=".baekji/tmp"
+
+die() {
+    printf 'bkj-tui: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: bkj-tui <command> [args...]
+
+Commands:
+  start <name> [--cols C] [--rows R] -- <cmd...>
+                               Start detached interactive session (default: 120x36)
+  list                         List active workspace sessions, sizes, and running commands
+  snap <name> [--lines N]      Capture screen text with cursor position (read-only)
+  send <name> <text> [--no-enter]
+                               Send literal text (`send-keys -l`) + Enter (unless --no-enter)
+  keys <name> <key...>         Send special key sequence (Enter, C-c, Escape, Tab, Up, Down...)
+  wait <name> <regex> [ms]     Poll every 100ms up to <ms> (default 5000, max 30000) for ERE match, then snap
+  stop <name>                  Terminate session (`kill-session`)
+EOF
+}
+
+require_tmux() {
+    [[ -x "$TMUX_BIN" ]] || die "required binary not found: $TMUX_BIN"
+}
+
+socket_path() {
+    local sock
+    sock="$(pwd -P)/${SOCK_DIR_REL}/tmux.sock"
+    (( ${#sock} < 104 )) || die "workspace socket path too long (${#sock} >= 104 bytes): $sock"
+    printf '%s\n' "$sock"
+}
+
+tmux_exec() {
+    local sock="$1"
+    shift
+    env -u TMUX "$TMUX_BIN" -f /dev/null -S "$sock" "$@"
+}
+
+validate_name() {
+    local name="${1:-}"
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || die "invalid session name '$name' (allowed: letters, digits, ., _, -)"
+}
+
+validate_int_range() {
+    local label="$1" val="$2" min="$3" max="$4"
+    [[ "$val" =~ ^[0-9]+$ ]] && (( val >= min && val <= max )) \
+        || die "invalid ${label} '${val}' (expected integer ${min}-${max})"
+}
+
+session_exists() {
+    local sock="$1" name="$2"
+    [[ -S "$sock" ]] && tmux_exec "$sock" has-session -t "=${name}" >/dev/null 2>&1
+}
+
+render_snap() {
+    local sock="$1" name="$2" lines="${3:-}"
+    local target="=${name}:"
+    local meta raw trimmed
+    meta="$(tmux_exec "$sock" display-message -p -t "$target" \
+        'cursor=#{cursor_x},#{cursor_y} size=#{pane_width}x#{pane_height} cmd=#{pane_current_command}')"
+    if [[ -n "$lines" ]]; then
+        raw="$(tmux_exec "$sock" capture-pane -p -t "$target" -S "-${lines}")"
+    else
+        raw="$(tmux_exec "$sock" capture-pane -p -t "$target")"
+    fi
+    # Trim trailing blank lines while preserving internal spacing and indentation.
+    trimmed="$(printf '%s\n' "$raw" | awk '
+        { buf[NR] = $0; if ($0 ~ /[^[:space:]]/) last = NR }
+        END { for (i = 1; i <= last; i++) print buf[i] }
+    ')"
+    if [[ -n "$lines" && -n "$trimmed" ]]; then
+        trimmed="$(printf '%s\n' "$trimmed" | tail -n "$lines")"
+    fi
+    printf '[bkj-tui:%s %s]\n' "$name" "$meta"
+    if [[ -n "$trimmed" ]]; then
+        printf '%s\n' "$trimmed"
+    fi
+}
+
+cmd_start() {
+    require_tmux
+    [[ $# -ge 3 ]] || die "usage: bkj-tui start <name> [--cols C] [--rows R] -- <cmd...>"
+    local name="$1"
+    shift
+    validate_name "$name"
+
+    local cols=120 rows=36
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cols)
+                [[ $# -ge 2 ]] || die "--cols requires a value"
+                cols="$2"
+                shift 2
+                ;;
+            --rows)
+                [[ $# -ge 2 ]] || die "--rows requires a value"
+                rows="$2"
+                shift 2
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                die "unknown start option '$1' (expected --cols, --rows, or -- <cmd...>)"
+                ;;
+        esac
+    done
+
+    [[ $# -ge 1 ]] || die "usage: bkj-tui start <name> [--cols C] [--rows R] -- <cmd...>"
+    validate_int_range "--cols" "$cols" 20 400
+    validate_int_range "--rows" "$rows" 5 200
+
+    local sock
+    sock="$(socket_path)"
+    if session_exists "$sock" "$name"; then
+        die "session '${name}' already exists (stop it first via: bkj-tui stop ${name})"
+    fi
+
+    mkdir -p "$(dirname "$sock")"
+    tmux_exec "$sock" new-session -d -s "$name" -x "$cols" -y "$rows" -- "$@"
+    printf 'Started session %s (%sx%s): %s\n' "$name" "$cols" "$rows" "$*"
+}
+
+cmd_list() {
+    require_tmux
+    [[ $# -eq 0 ]] || die "usage: bkj-tui list"
+    local sock
+    sock="$(socket_path)"
+    if [[ ! -S "$sock" ]]; then
+        printf 'No active bkj-tui sessions.\n'
+        return 0
+    fi
+    local out
+    if ! out="$(tmux_exec "$sock" list-panes -a -F '  #{session_name} | #{pane_width}x#{pane_height} | cmd=#{pane_current_command} | pid=#{pane_pid}' 2>/dev/null)"; then
+        printf 'No active bkj-tui sessions.\n'
+        return 0
+    fi
+    if [[ -z "$out" ]]; then
+        printf 'No active bkj-tui sessions.\n'
+    else
+        printf 'Active bkj-tui sessions:\n%s\n' "$out"
+    fi
+}
+
+cmd_snap() {
+    require_tmux
+    [[ $# -ge 1 ]] || die "usage: bkj-tui snap <name> [--lines N]"
+    local name="$1"
+    shift
+    validate_name "$name"
+
+    local lines=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --lines)
+                [[ $# -ge 2 ]] || die "--lines requires an integer value"
+                lines="$2"
+                validate_int_range "--lines" "$lines" 1 500
+                shift 2
+                ;;
+            *)
+                die "unknown snap option '$1' (allowed: --lines N)"
+                ;;
+        esac
+    done
+
+    local sock
+    sock="$(socket_path)"
+    session_exists "$sock" "$name" || die "session '${name}' not found"
+    render_snap "$sock" "$name" "$lines"
+}
+
+cmd_send() {
+    require_tmux
+    [[ $# -ge 2 && $# -le 3 ]] || die "usage: bkj-tui send <name> <text> [--no-enter]"
+    local name="$1" text="$2" no_enter=0
+    validate_name "$name"
+
+    if [[ $# -eq 3 ]]; then
+        [[ "$3" == "--no-enter" ]] || die "unknown send option '$3' (allowed: --no-enter)"
+        no_enter=1
+    fi
+
+    local sock
+    sock="$(socket_path)"
+    session_exists "$sock" "$name" || die "session '${name}' not found"
+
+    tmux_exec "$sock" send-keys -t "=${name}:" -l -- "$text"
+    if (( ! no_enter )); then
+        tmux_exec "$sock" send-keys -t "=${name}:" Enter
+    fi
+    printf 'Sent to %s%s\n' "$name" "$( (( no_enter )) && printf ' (no-enter)' || true )"
+}
+
+cmd_keys() {
+    require_tmux
+    [[ $# -ge 2 ]] || die "usage: bkj-tui keys <name> <key...>"
+    local name="$1"
+    shift
+    validate_name "$name"
+
+    local sock
+    sock="$(socket_path)"
+    session_exists "$sock" "$name" || die "session '${name}' not found"
+    tmux_exec "$sock" send-keys -t "=${name}:" -- "$@"
+    printf 'Sent keys to %s: %s\n' "$name" "$*"
+}
+
+cmd_wait() {
+    require_tmux
+    [[ $# -eq 2 || $# -eq 3 ]] || die "usage: bkj-tui wait <name> <grep_ere_regex> [timeout_ms]"
+    local name="$1" regex="$2" timeout_ms="${3:-5000}"
+    validate_name "$name"
+    [[ -n "$regex" ]] || die "regex cannot be empty"
+    validate_int_range "timeout_ms" "$timeout_ms" 100 30000
+
+    local sock
+    sock="$(socket_path)"
+    session_exists "$sock" "$name" || die "session '${name}' not found"
+
+    local start_ms now_ms raw
+    start_ms="$(date +%s%3N)"
+    while true; do
+        if ! session_exists "$sock" "$name"; then
+            die "session '${name}' exited while waiting for regex: ${regex}"
+        fi
+        raw="$(tmux_exec "$sock" capture-pane -p -t "=${name}:")"
+        if printf '%s\n' "$raw" | grep -Eq -- "$regex"; then
+            render_snap "$sock" "$name" ""
+            return 0
+        fi
+        now_ms="$(date +%s%3N)"
+        if (( now_ms - start_ms >= timeout_ms )); then
+            render_snap "$sock" "$name" ""
+            die "wait timed out after ${timeout_ms}ms for regex: ${regex}"
+        fi
+        sleep 0.1
+    done
+}
+
+cmd_stop() {
+    require_tmux
+    [[ $# -eq 1 ]] || die "usage: bkj-tui stop <name>"
+    local name="$1"
+    validate_name "$name"
+
+    local sock
+    sock="$(socket_path)"
+    session_exists "$sock" "$name" || die "session '${name}' not found"
+    tmux_exec "$sock" kill-session -t "=${name}"
+    if ! tmux_exec "$sock" list-sessions >/dev/null 2>&1; then
+        rm -f "$sock"
+    fi
+    printf 'Stopped session %s\n' "$name"
+}
+
+main() {
+    local subcmd="${1:-help}"
+    shift || true
+    case "$subcmd" in
+        start)          cmd_start "$@" ;;
+        list)           cmd_list "$@" ;;
+        snap)           cmd_snap "$@" ;;
+        send)           cmd_send "$@" ;;
+        keys)           cmd_keys "$@" ;;
+        wait)           cmd_wait "$@" ;;
+        stop)           cmd_stop "$@" ;;
+        -h|--help|help) usage ;;
+        *)              die "unknown command: $subcmd (try: bkj-tui --help)" ;;
+    esac
+}
+
+main "$@"

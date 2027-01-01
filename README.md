@@ -218,6 +218,9 @@ Once declared, run `/connect zai-coding` (or export `ZAI_API_KEY`), switch via `
 - [`examples/profiles.yaml`](https://github.com/10o0o/baekji/blob/main/examples/profiles.yaml): multi-provider profiles and HTTP 429 fallback chains
 - [`examples/hooks.yaml`](https://github.com/10o0o/baekji/blob/main/examples/hooks.yaml): zero-token `pre_tool` and `post_edit` shell hooks (also supported per-repo at `.baekji/hooks.yaml`)
 - [`examples/permissions.yaml`](https://github.com/10o0o/baekji/blob/main/examples/permissions.yaml): declarative `allow`, `ask`, and `deny` command-prefix rules (auto-learned when you press `[a]` on an approval card)
+- [`examples/web/`](https://github.com/10o0o/baekji/tree/main/examples/web): WSL2 Windows Chrome CDP wrapper (`bkj-web`), permission template, and on-demand `web` skill
+- [`examples/tui/`](https://github.com/10o0o/baekji/tree/main/examples/tui): workspace-isolated `tmux` wrapper (`bkj-tui`) for interactive REPLs/TUIs, permission template, and `tui` skill
+- [`examples/win/`](https://github.com/10o0o/baekji/tree/main/examples/win): built-in Windows `csc.exe` + UIA single-window wrapper (`bkj-win`), permission template, and `win` skill
 
 ## Workspace Structure
 

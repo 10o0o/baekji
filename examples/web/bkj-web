@@ -1,0 +1,655 @@
+#!/usr/bin/env bash
+# Thin WSL2 -> Windows Chrome CDP wrapper for baekji using `agent-browser`.
+# Keeps baekji core untouched (0 prompt tax, 0 core changes) and stores
+# screenshots inside workspace `.baekji/tmp/` so `read` can inspect them even
+# when `bwrap` isolates `/tmp`.
+
+set -euo pipefail
+
+PORT="${BKJ_WEB_PORT:-9222}"
+HOST="127.0.0.1"
+CDP_BASE="http://${HOST}:${PORT}"
+SHOT_DIR=".baekji/tmp"
+
+die() {
+    printf 'bkj-web: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: bkj-web <command> [args...]
+
+Session & Navigation:
+  launch [profile]       Launch Windows Chrome with isolated Windows-local profile on 127.0.0.1:<port>
+  launch-app <exe> [args...] Launch Windows Electron/Tauri/WebView2 app with CDP on 127.0.0.1:<port>
+  status                 Show CDP connection status and open tabs on 127.0.0.1:<port>
+  open <url>             Navigate to <url> via `agent-browser --cdp <port>`
+  tab [args...]          List or switch/open/close tabs (`tab`, `tab new`, `tab <n>`, `tab close`)
+  wait <sel|ms>          Wait for selector, load state, or milliseconds
+
+Interaction:
+  snap [opts...]         Interactive accessibility snapshot (`snapshot -i`)
+  click <ref> [opts...]  Click element reference (e.g. @e1)
+  fill <ref> <text>      Clear and fill element reference
+  press <key>            Press key (e.g. Enter, Tab, Control+a)
+  select <ref> <val...>  Select dropdown option by value or label
+  scroll <dir> [px]      Scroll page (up|down|left|right)
+  upload <ref> <file...> Convert WSL file path(s) via `wslpath -w` and upload to <ref>
+  eval <js>              Evaluate JavaScript in active page
+
+Debugging & Performance:
+  shot [name] [--full]   Save PNG screenshot under `.baekji/tmp/` and print its relative path
+  console [--clear|--all] Concise page errors, console errors/warnings, and recent logs
+  network [--clear|--filter <pat>|--all] Concise failed and recent network requests
+  perf                   Compact <=2KB JSON for active tab (Navigation Timing, FCP/LCP/CLS/LongTasks, Top5 resources, DOM/Heap)
+  winpath <path>         Convert a WSL path to a Windows path via `wslpath -w`
+
+Environment:
+  BKJ_WEB_PORT           CDP loopback port (default: 9222; always bound to 127.0.0.1)
+  BKJ_CHROME_EXE         Override Windows chrome.exe path (WSL path)
+  BKJ_WIN_USER           Override Windows username for C:\Users\<user>\.baekji-chrome\<profile>
+EOF
+}
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found in PATH: $1"
+}
+
+validate_port() {
+    [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1024 && PORT <= 65535 )) \
+        || die "invalid BKJ_WEB_PORT: '$PORT' (expected 1024-65535)"
+}
+
+detect_win_user() {
+    if [[ -n "${BKJ_WIN_USER:-}" ]]; then
+        printf '%s\n' "$BKJ_WIN_USER"
+        return 0
+    fi
+    require_cmd cmd.exe
+    local user
+    user="$(cd /mnt/c && cmd.exe /c 'echo %USERNAME%' </dev/null 2>/dev/null | tr -d '\r\n')"
+    [[ -n "$user" && "$user" != "%USERNAME%" ]] || die "failed to detect Windows username; set BKJ_WIN_USER"
+    printf '%s\n' "$user"
+}
+
+detect_chrome_exe() {
+    local win_user="$1"
+    if [[ -n "${BKJ_CHROME_EXE:-}" ]]; then
+        [[ -x "$BKJ_CHROME_EXE" ]] || die "BKJ_CHROME_EXE is not executable: $BKJ_CHROME_EXE"
+        printf '%s\n' "$BKJ_CHROME_EXE"
+        return 0
+    fi
+    local candidates=(
+        "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
+        "/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe"
+        "/mnt/c/Users/${win_user}/AppData/Local/Google/Chrome/Application/chrome.exe"
+    )
+    local p
+    for p in "${candidates[@]}"; do
+        if [[ -x "$p" ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    die "Windows chrome.exe not found; set BKJ_CHROME_EXE"
+}
+
+# Convert a WSL path to a Windows path for Windows Chrome file uploads.
+to_win_path() {
+    local input="${1:-}"
+    [[ -n "$input" ]] || die "to_win_path requires a path argument"
+    require_cmd wslpath
+    if [[ "$input" =~ ^[A-Za-z]:\\ ]]; then
+        printf '%s\n' "$input"
+        return 0
+    fi
+    local abs_path="$input"
+    if [[ -e "$input" ]]; then
+        abs_path="$(realpath "$input")"
+    fi
+    wslpath -w "$abs_path"
+}
+
+probe_cdp_http_code() {
+    local code
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 2 "${CDP_BASE}/json/version" 2>/dev/null)" || true
+    printf '%s\n' "${code:-000}"
+}
+
+print_version_summary() {
+    local body="$1"
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s\n' "$body" | jq -r '"CDP OK: \(.Browser // "Chrome") | ws=\(.webSocketDebuggerUrl // "n/a")"'
+    else
+        printf 'CDP OK (%s/json/version)\n%s\n' "$CDP_BASE" "$body"
+    fi
+}
+
+cmd_launch() {
+    local profile="${1:-default}"
+    [[ "$profile" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || die "invalid profile name '$profile' (allowed: letters, digits, ., _, -)"
+
+    require_cmd curl
+    validate_port
+
+    local win_user base_dir active_file alt_port
+    win_user="$(detect_win_user)"
+    base_dir="/mnt/c/Users/${win_user}/.baekji-chrome"
+    active_file="${base_dir}/.active-port-${PORT}"
+    alt_port=$(( PORT < 65535 ? PORT + 1 : PORT - 1 ))
+
+    local code
+    code="$(probe_cdp_http_code)"
+    if [[ "$code" == "200" ]]; then
+        if [[ -f "$active_file" ]]; then
+            local active_profile
+            active_profile="$(tr -d '\r\n' < "$active_file")"
+            if [[ -n "$active_profile" && "$active_profile" != "$profile" ]]; then
+                die "port ${PORT} is already active with profile '${active_profile}' (requested '${profile}'). Close that Chrome window or use a separate port (e.g. BKJ_WEB_PORT=${alt_port} bkj-web launch ${profile})"
+            fi
+        else
+            die "port ${PORT} already has an untracked CDP session (no profile marker at ${active_file}). Close that Chrome window or use a separate port (e.g. BKJ_WEB_PORT=${alt_port} bkj-web launch ${profile})"
+        fi
+
+        local body
+        body="$(curl -fsS --max-time 2 "${CDP_BASE}/json/version")"
+        printf 'Already connected on %s (profile=%s)\n' "$CDP_BASE" "$profile"
+        print_version_summary "$body"
+        return 0
+    elif [[ "$code" != "000" ]]; then
+        die "port ${PORT} on ${HOST} is already in use (HTTP ${code} at /json/version — likely personal Chrome chrome://inspect/#remote-debugging). Close/disable that listener or retry with BKJ_WEB_PORT=${alt_port}"
+    fi
+
+    local chrome_exe wsl_profile_dir win_profile_dir
+    chrome_exe="$(detect_chrome_exe "$win_user")"
+
+    # Pure Windows local path only (never \\wsl.localhost\... which breaks Chrome SQLite/LevelDB locks).
+    wsl_profile_dir="${base_dir}/${profile}"
+    win_profile_dir="C:\\Users\\${win_user}\\.baekji-chrome\\${profile}"
+    mkdir -p "$wsl_profile_dir"
+    rm -f "$active_file"
+
+    # Never pass --remote-debugging-address=0.0.0.0; bind strictly to loopback 127.0.0.1.
+    # --disable-backgrounding-occluded-windows keeps paint/FCP/LCP accurate when a terminal covers Chrome.
+    nohup "$chrome_exe" \
+        "--remote-debugging-port=${PORT}" \
+        "--user-data-dir=${win_profile_dir}" \
+        --no-first-run \
+        --no-default-browser-check \
+        --disable-backgrounding-occluded-windows \
+        </dev/null >/dev/null 2>&1 &
+
+    local i body
+    for i in $(seq 1 40); do
+        if body="$(curl -fsS --connect-timeout 1 --max-time 2 "${CDP_BASE}/json/version" 2>/dev/null)"; then
+            printf '%s\n' "$profile" > "$active_file"
+            printf 'Launched profile=%s (%s) on %s\n' "$profile" "$win_profile_dir" "$CDP_BASE"
+            print_version_summary "$body"
+            return 0
+        fi
+        sleep 0.25
+    done
+
+    die "timed out waiting for ${CDP_BASE}/json/version (check WSL2 networkingMode=mirrored and port ${PORT})"
+}
+
+cmd_launch_app() {
+    [[ $# -ge 1 ]] || die "usage: bkj-web launch-app <win_exe_path> [app_args...]"
+    require_cmd curl
+    validate_port
+
+    local raw_exe="$1"
+    shift
+
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --remote-debugging-address=0.0.0.0|--remote-debugging-address=::*)
+                die "binding remote debugging to non-loopback address is forbidden: $arg"
+                ;;
+        esac
+    done
+
+    local alt_port code
+    alt_port=$(( PORT < 65535 ? PORT + 1 : PORT - 1 ))
+    code="$(probe_cdp_http_code)"
+    if [[ "$code" != "000" ]]; then
+        die "port ${PORT} on ${HOST} is already in use (HTTP ${code} at /json/version). Close that listener or retry with BKJ_WEB_PORT=${alt_port}"
+    fi
+
+    local wsl_exe="$raw_exe"
+    if [[ "$raw_exe" =~ ^[A-Za-z]:\\ ]]; then
+        require_cmd wslpath
+        wsl_exe="$(wslpath -u "$raw_exe")"
+    fi
+    [[ -f "$wsl_exe" && -x "$wsl_exe" ]] || die "Windows executable not found or not executable: $raw_exe ($wsl_exe)"
+
+    local win_user base_dir active_file app_tag
+    win_user="$(detect_win_user)"
+    base_dir="/mnt/c/Users/${win_user}/.baekji-chrome"
+    active_file="${base_dir}/.active-port-${PORT}"
+    app_tag="app:$(basename "$wsl_exe")"
+    mkdir -p "$base_dir"
+    rm -f "$active_file"
+
+    local wslenv_val="WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS/w"
+    if [[ -n "${WSLENV:-}" ]]; then
+        wslenv_val="${WSLENV}:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS/w"
+    fi
+
+    # Inject loopback-only CDP port for both Electron/Chromium CLI args and WebView2/Tauri env.
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=${PORT}" \
+    WSLENV="$wslenv_val" \
+    nohup "$wsl_exe" \
+        "--remote-debugging-port=${PORT}" \
+        "$@" \
+        </dev/null >/dev/null 2>&1 &
+
+    local i body
+    for i in $(seq 1 48); do
+        if body="$(curl -fsS --connect-timeout 1 --max-time 2 "${CDP_BASE}/json/version" 2>/dev/null)"; then
+            printf '%s\n' "$app_tag" > "$active_file"
+            printf 'Launched app=%s on %s\n' "$(basename "$wsl_exe")" "$CDP_BASE"
+            print_version_summary "$body"
+            return 0
+        fi
+        sleep 0.25
+    done
+
+    die "timed out waiting for ${CDP_BASE}/json/version from $(basename "$wsl_exe") (verify app supports --remote-debugging-port or WebView2)"
+}
+
+cmd_status() {
+    require_cmd curl
+    validate_port
+
+    local code
+    code="$(probe_cdp_http_code)"
+    if [[ "$code" == "000" ]]; then
+        die "no CDP listener on ${CDP_BASE} (run: bkj-web launch [profile])"
+    elif [[ "$code" != "200" ]]; then
+        die "${CDP_BASE}/json/version returned HTTP ${code} (non-standard listener or Chrome remote-debugging consent mode; try BKJ_WEB_PORT=9223)"
+    fi
+
+    local ver tabs
+    ver="$(curl -fsS --max-time 2 "${CDP_BASE}/json/version")"
+    print_version_summary "$ver"
+
+    tabs="$(curl -fsS --max-time 2 "${CDP_BASE}/json/list")"
+    if command -v jq >/dev/null 2>&1; then
+        printf 'Open tabs:\n'
+        printf '%s\n' "$tabs" | jq -r '
+            [.[] | select(.type == "page")] |
+            if length == 0 then "  (none)"
+            else to_entries[] | "  [\(.key + 1)] \(.value.title // "(untitled)") — \(.value.url)"
+            end
+        '
+    else
+        printf '%s\n' "$tabs"
+    fi
+}
+
+run_agent_browser() {
+    require_cmd agent-browser
+    validate_port
+    exec agent-browser --cdp "$PORT" "$@"
+}
+
+cmd_open() {
+    [[ $# -ge 1 ]] || die "usage: bkj-web open <url>"
+    run_agent_browser open "$@"
+}
+
+cmd_snap() {
+    run_agent_browser snapshot -i "$@"
+}
+
+cmd_click() {
+    [[ $# -ge 1 ]] || die "usage: bkj-web click <ref> [opts...]"
+    run_agent_browser click "$@"
+}
+
+cmd_fill() {
+    [[ $# -ge 2 ]] || die "usage: bkj-web fill <ref> <text> [opts...]"
+    run_agent_browser fill "$@"
+}
+
+cmd_press() {
+    [[ $# -ge 1 ]] || die "usage: bkj-web press <key> [opts...]"
+    run_agent_browser press "$@"
+}
+
+cmd_select() {
+    [[ $# -ge 2 ]] || die "usage: bkj-web select <ref> <val...> [opts...]"
+    run_agent_browser select "$@"
+}
+
+cmd_scroll() {
+    [[ $# -ge 1 ]] || die "usage: bkj-web scroll <dir> [px]"
+    run_agent_browser scroll "$@"
+}
+
+cmd_wait() {
+    [[ $# -ge 1 ]] || die "usage: bkj-web wait <sel|ms> [opts...]"
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --fn|--fn=*)
+                die "--fn executes arbitrary JavaScript and is disallowed in wait; use: bkj-web eval <js>"
+                ;;
+        esac
+    done
+    run_agent_browser wait "$@"
+}
+
+cmd_tab() {
+    run_agent_browser tab "$@"
+}
+
+cmd_eval() {
+    [[ $# -ge 1 ]] || die "usage: bkj-web eval <js> [opts...]"
+    run_agent_browser eval "$@"
+}
+
+cmd_shot() {
+    require_cmd agent-browser
+    validate_port
+
+    local name=""
+    if [[ $# -ge 1 && "$1" != -* ]]; then
+        name="$1"
+        shift
+    else
+        name="shot-$(date +%Y%m%d-%H%M%S)"
+    fi
+
+    name="${name%.png}"
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || die "invalid screenshot name '$name' (use simple filename characters only)"
+
+    local extra_args=()
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --full|-f) extra_args+=("$arg") ;;
+            *)         die "unknown shot option: '$arg' (allowed: --full, -f)" ;;
+        esac
+    done
+
+    mkdir -p "$SHOT_DIR"
+    local rel_path="${SHOT_DIR}/${name}.png"
+    local abs_path
+    abs_path="$(pwd -P)/${rel_path}"
+
+    agent-browser --cdp "$PORT" screenshot "$abs_path" "${extra_args[@]}" >/dev/null
+    [[ -f "$abs_path" ]] || die "screenshot was not created at $rel_path"
+    printf '%s\n' "$rel_path"
+}
+
+cmd_upload() {
+    [[ $# -ge 2 ]] || die "usage: bkj-web upload <ref> <file...>"
+    local ref="$1"
+    shift
+    local win_files=()
+    local f
+    for f in "$@"; do
+        [[ -e "$f" || "$f" =~ ^[A-Za-z]:\\ ]] || die "upload file not found: $f"
+        win_files+=("$(to_win_path "$f")")
+    done
+    run_agent_browser upload "$ref" "${win_files[@]}"
+}
+
+cmd_console() {
+    require_cmd agent-browser
+    require_cmd jq
+    validate_port
+
+    local show_all=0
+    local clear_only=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --clear) clear_only=1; shift ;;
+            --all)   show_all=1; shift ;;
+            *)       die "unknown console option: $1 (supported: --clear, --all)" ;;
+        esac
+    done
+
+    if (( clear_only )); then
+        agent-browser --cdp "$PORT" console --clear >/dev/null
+        agent-browser --cdp "$PORT" errors --clear >/dev/null
+        printf 'Cleared console messages and page errors.\n'
+        return 0
+    fi
+
+    local c_json e_json
+    c_json="$(agent-browser --cdp "$PORT" --json console)"
+    e_json="$(agent-browser --cdp "$PORT" --json errors)"
+
+    printf '%s\n%s\n' "$c_json" "$e_json" | jq -rs \
+        --argjson all "$show_all" '
+        def trim($s; $n): ($s | tostring | gsub("[\r\n\t]+"; " ")) as $t | if ($t | length) > $n then ($t[0:$n] + "…") else $t end;
+        def level_of: ((.type // .level // "log") | ascii_downcase);
+        def text_of: (if type == "string" then . else (.text // .message // (. | tojson)) end);
+        (.[0].data.messages // []) as $msgs |
+        (.[1].data.errors // []) as $errs |
+        ([$msgs[] | select((level_of == "error") or (level_of == "warning") or (level_of == "warn"))]) as $ew |
+        ([$msgs[] | select((level_of != "error") and (level_of != "warning") and (level_of != "warn"))]) as $other |
+        ($all == 1) as $showAll |
+        (if $showAll then 20 else 5 end) as $otherLim |
+        "Console summary: page_errors=\($errs|length) console_err_warn=\($ew|length) other_logs=\($other|length)",
+        (if ($errs|length) > 0 then
+            "Page errors (latest \(if ($errs|length) > 15 then 15 else ($errs|length) end)):",
+            ($errs[-15:][] | "  [pageerror] \(trim(text_of; 160))")
+         else empty end),
+        (if ($ew|length) > 0 then
+            "Console errors/warnings (latest \(if ($ew|length) > 15 then 15 else ($ew|length) end)):",
+            ($ew[-15:][] | "  [\(level_of)] \(trim(text_of; 160))")
+         else empty end),
+        (if ($other|length) > 0 then
+            "Recent logs (latest \(if ($other|length) > $otherLim then $otherLim else ($other|length) end) of \($other|length)):",
+            ($other[-$otherLim:][] | "  [\(level_of)] \(trim(text_of; 140))")
+         else empty end)
+    '
+}
+
+cmd_network() {
+    require_cmd agent-browser
+    require_cmd jq
+    validate_port
+
+    local show_all=0
+    local clear_only=0
+    local filter_pat=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --clear)  clear_only=1; shift ;;
+            --all)    show_all=1; shift ;;
+            --filter)
+                [[ $# -ge 2 ]] || die "usage: bkj-web network --filter <pattern>"
+                filter_pat="$2"
+                shift 2
+                ;;
+            *) die "unknown network option: $1 (supported: --clear, --filter <pat>, --all)" ;;
+        esac
+    done
+
+    if (( clear_only )); then
+        agent-browser --cdp "$PORT" network requests --clear >/dev/null
+        printf 'Cleared captured network requests.\n'
+        return 0
+    fi
+
+    local args=(--cdp "$PORT" --json network requests)
+    if [[ -n "$filter_pat" ]]; then
+        args+=(--filter "$filter_pat")
+    fi
+
+    agent-browser "${args[@]}" | jq -r \
+        --argjson all "$show_all" '
+        def short_url($u): ($u // "" | tostring) as $s | if ($s | length) > 110 then ($s[0:107] + "...") else $s end;
+        def fmt_req: "  \(.method // "GET") \(.status // 0) \(.resourceType // "-") \(short_url(.url))";
+        (.data.requests // []) as $reqs |
+        ([$reqs[] | select(((.status // 0) == 0) or ((.status // 0) >= 400))]) as $failed |
+        (if $all == 1 then 30 else 15 end) as $lim |
+        "Network summary: total=\($reqs|length) failed=\($failed|length)",
+        (if ($failed|length) > 0 then
+            "Failed requests (latest \(if ($failed|length) > 20 then 20 else ($failed|length) end)):",
+            ($failed[-20:][] | fmt_req)
+         else empty end),
+        (if ($reqs|length) > 0 then
+            "Recent requests (latest \(if ($reqs|length) > $lim then $lim else ($reqs|length) end) of \($reqs|length)):",
+            ($reqs[-$lim:][] | fmt_req)
+         else empty end)
+    '
+}
+
+cmd_perf() {
+    [[ $# -eq 0 ]] || die "usage: bkj-web perf (navigate first via: bkj-web open <url> && bkj-web perf)"
+    require_cmd agent-browser
+    require_cmd jq
+    validate_port
+
+    local js
+    read -r -d '' js <<'EOF' || true
+(async () => {
+  const round = (v, d = 0) => (typeof v === 'number' && Number.isFinite(v)) ? Math.round(v * (10 ** d)) / (10 ** d) : null;
+  const shortUrl = (raw, max = 42) => {
+    try {
+      const u = new URL(raw, location.href);
+      let s = (u.origin === location.origin ? '' : u.host) + u.pathname;
+      if (s.length > max) s = '…' + s.slice(-(max - 1));
+      return s || '/';
+    } catch {
+      const s = String(raw || '');
+      return s.length > max ? '…' + s.slice(-(max - 1)) : s;
+    }
+  };
+  const elTag = (el) => {
+    if (!el || !el.tagName) return null;
+    let s = el.tagName.toLowerCase();
+    if (el.id) s += '#' + el.id;
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+      : '';
+    if (cls) s += '.' + cls;
+    return s.length > 40 ? s.slice(0, 39) + '…' : s;
+  };
+
+  let lcpEntry = null;
+  let cls = 0;
+  let ltCount = 0;
+  let ltMax = 0;
+  const obs = [];
+  const observe = (type, fn) => {
+    try {
+      const po = new PerformanceObserver((list) => { for (const e of list.getEntries()) fn(e); });
+      po.observe({ type, buffered: true });
+      obs.push(po);
+    } catch {}
+  };
+  observe('largest-contentful-paint', (e) => { lcpEntry = e; });
+  observe('layout-shift', (e) => { if (!e.hadRecentInput) cls += e.value || 0; });
+  observe('longtask', (e) => { ltCount++; if ((e.duration || 0) > ltMax) ltMax = e.duration; });
+
+  await new Promise((r) => setTimeout(r, 80));
+  for (const po of obs) { try { po.disconnect(); } catch {} }
+
+  const nav = performance.getEntriesByType('navigation')[0] || {};
+  const fcpEntry = performance.getEntriesByType('paint').find((e) => e.name === 'first-contentful-paint');
+  const res = performance.getEntriesByType('resource') || [];
+
+  const mapRes = (r, maxLen) => {
+    const kb = round((r.transferSize || r.encodedBodySize || 0) / 1024, 1);
+    const o = { u: shortUrl(r.name, maxLen), t: r.initiatorType || 'other', ms: round(r.duration), kb };
+    if (r.renderBlockingStatus === 'blocking') o.rb = 1;
+    return o;
+  };
+  const blockingRes = res.filter((r) => r.renderBlockingStatus === 'blocking');
+
+  const build = (urlLen, lim) => {
+    const out = {
+      url: location.href.length > 96 ? location.href.slice(0, 95) + '…' : location.href,
+      nav: {
+        ttfb: round(nav.responseStart),
+        domInteractive: round(nav.domInteractive),
+        load: round(nav.loadEventEnd)
+      },
+      vitals: {
+        fcp: fcpEntry ? round(fcpEntry.startTime) : null,
+        lcp: lcpEntry ? { ms: round(lcpEntry.startTime), el: elTag(lcpEntry.element) } : null,
+        cls: round(cls, 4),
+        longTasks: { count: ltCount, maxMs: round(ltMax) }
+      },
+      res: {
+        total: res.length,
+        blockingCount: blockingRes.length,
+        blockingTop5: blockingRes.slice().sort((a, b) => (b.duration || 0) - (a.duration || 0)).slice(0, lim).map((r) => shortUrl(r.name, urlLen)),
+        slowTop5: res.slice().sort((a, b) => (b.duration || 0) - (a.duration || 0)).slice(0, lim).map((r) => mapRes(r, urlLen)),
+        largeTop5: res.filter((r) => (r.transferSize || r.encodedBodySize || 0) > 0)
+          .sort((a, b) => (b.transferSize || b.encodedBodySize || 0) - (a.transferSize || a.encodedBodySize || 0))
+          .slice(0, lim).map((r) => mapRes(r, urlLen))
+      },
+      dom: {
+        nodes: document.getElementsByTagName('*').length,
+        heapMB: performance.memory ? round(performance.memory.usedJSHeapSize / 1048576, 1) : null
+      }
+    };
+    if (document.visibilityState !== 'visible') out.vis = document.visibilityState;
+    return out;
+  };
+
+  const enc = new TextEncoder();
+  const budgets = [[42, 5], [30, 5], [24, 4], [20, 3], [16, 2]];
+  for (const [uLen, lim] of budgets) {
+    const payload = build(uLen, lim);
+    if (enc.encode(JSON.stringify(payload)).length <= 2047) return payload;
+  }
+  const minimal = build(16, 1);
+  delete minimal.res.blockingTop5;
+  return minimal;
+})()
+EOF
+
+    local raw out
+    raw="$(agent-browser --cdp "$PORT" --json eval "$js")"
+    out="$(printf '%s\n' "$raw" | jq -c 'if .success then .data.result else error(.error // "eval failed") end')"
+
+    local byte_len
+    byte_len="$(printf '%s\n' "$out" | wc -c)"
+    if (( byte_len > 2048 )); then
+        out="$(printf '%s\n' "$out" | jq -c 'del(.res.blockingTop5) | .res.slowTop5 = (.res.slowTop5[:3]) | .res.largeTop5 = (.res.largeTop5[:3])')"
+    fi
+    printf '%s\n' "$out"
+}
+
+main() {
+    local subcmd="${1:-help}"
+    shift || true
+    case "$subcmd" in
+        launch)      cmd_launch "$@" ;;
+        launch-app)  cmd_launch_app "$@" ;;
+        status)      cmd_status "$@" ;;
+        open)        cmd_open "$@" ;;
+        snap)        cmd_snap "$@" ;;
+        click)       cmd_click "$@" ;;
+        fill)        cmd_fill "$@" ;;
+        press)       cmd_press "$@" ;;
+        select)      cmd_select "$@" ;;
+        scroll)      cmd_scroll "$@" ;;
+        wait)        cmd_wait "$@" ;;
+        tab)         cmd_tab "$@" ;;
+        eval)        cmd_eval "$@" ;;
+        shot)        cmd_shot "$@" ;;
+        upload)      cmd_upload "$@" ;;
+        console)     cmd_console "$@" ;;
+        network)     cmd_network "$@" ;;
+        perf)        cmd_perf "$@" ;;
+        winpath)     to_win_path "$@" ;;
+        -h|--help|help) usage ;;
+        *)           die "unknown command: $subcmd (try: bkj-web --help)" ;;
+    esac
+}
+
+main "$@"

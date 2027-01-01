@@ -1,0 +1,29 @@
+# Browser automation permission rules for `bkj-web` (examples/web/bkj-web).
+# Merge into `~/.config/baekji/permissions.yaml` or `<repo>/.baekji/permissions.yaml`.
+# Precedence per command segment: deny > ask > allow.
+# Always invoke via `bkj-web ...` (linked at `~/.local/bin/bkj-web`) so prefix rules match reliably.
+
+allow:
+  - "bkj-web status *"
+  - "bkj-web snap *"
+  - "bkj-web shot *"
+  - "bkj-web perf *"
+  - "bkj-web console *"
+  - "bkj-web network *"
+  - "bkj-web wait *"
+  - "bkj-web winpath *"
+
+ask:
+  - "bkj-web launch *"
+  - "bkj-web launch-app *"
+  - "bkj-web open *"
+  - "bkj-web click *"
+  - "bkj-web fill *"
+  - "bkj-web press *"
+  - "bkj-web select *"
+  - "bkj-web scroll *"
+  - "bkj-web tab *"
+  - "bkj-web upload *"
+  - "bkj-web eval *"
+
+deny: []

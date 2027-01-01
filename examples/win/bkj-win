@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# WSL2 -> Windows UIA observation & single-window capture wrapper (`bkj-win`).
+# Incrementally compiles `examples/win/BkjWin.cs` using Windows built-in .NET Framework 4.0
+# `csc.exe` (zero external SDK installs) into `C:\Users\<WindowsUser>\.baekji-win\bkj-win.exe`.
+
+set -euo pipefail
+
+CSC_EXE="/mnt/c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+NET_WIN_DIR='C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
+SHOT_DIR=".baekji/tmp"
+
+SCRIPT_REAL="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SCRIPT_REAL")"
+SRC_CS="${SCRIPT_DIR}/BkjWin.cs"
+
+die() {
+    printf 'bkj-win: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: bkj-win <command> [args...]
+
+Observation Commands (allow):
+  windows                List visible top-level Windows windows (0xHWND, pid, process, title, rect)
+  status                 Check whether the pinned window is still valid (HWND+PID), plus rect & foreground
+  snap [--depth D]       Dump UIA control tree (@u1, @u2, ...) to stdout and save refs.json
+  shot [name]            Capture ONLY the pinned window to `.baekji/tmp/<name>.png` and print relative path
+
+Control Commands (ask):
+  target <hwnd|substr>   Pin a single target window into target.json (errors if multiple match)
+  focus                  Restore (if minimized) and foreground the pinned window
+  click <@uN>            Invoke UIA pattern (Invoke/Toggle/Select/Expand) or focus-guarded mouse fallback
+  click-xy <rx> <ry> [--double|--right]
+                         Click window-relative coordinate (strictly bounded inside pinned window)
+  fill <@uN> <text>      Fill control via ValuePattern or IME-safe Unicode SendInput (refuses passwords)
+  type <text>            Type UTF-16 text into focused pinned window via Unicode SendInput
+  keys <key_or_combo...> Send window-scoped keys (Enter, Ctrl+S, Alt+F4...; blocks OS-global Win+ keys)
+  close                  Post graceful WM_CLOSE to the pinned window (never hard-kills)
+
+Environment:
+  BKJ_WIN_USER           Override Windows username for C:\Users\<user>\.baekji-win\
+EOF
+}
+
+detect_win_user() {
+    if [[ -n "${BKJ_WIN_USER:-}" ]]; then
+        printf '%s\n' "$BKJ_WIN_USER"
+        return 0
+    fi
+    # Fast 0ms extraction from WSL interop PATH before falling back to cmd.exe.
+    if [[ "$PATH" =~ /mnt/c/Users/([^/:]+)/AppData/ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    command -v cmd.exe >/dev/null 2>&1 || die "cmd.exe not found; set BKJ_WIN_USER"
+    local user
+    user="$(cd /mnt/c && cmd.exe /c 'echo %USERNAME%' </dev/null 2>/dev/null | tr -d '\r\n')"
+    [[ -n "$user" && "$user" != "%USERNAME%" ]] || die "failed to detect Windows username; set BKJ_WIN_USER"
+    printf '%s\n' "$user"
+}
+
+ensure_compiled() {
+    local win_user="$1"
+    local wsl_state_dir="/mnt/c/Users/${win_user}/.baekji-win"
+    local win_state_dir="C:\\Users\\${win_user}\\.baekji-win"
+    local wsl_exe="${wsl_state_dir}/bkj-win.exe"
+    local hash_file="${wsl_state_dir}/BkjWin.cs.sha256"
+
+    [[ -f "$SRC_CS" ]] || die "source file not found: $SRC_CS"
+    local src_hash
+    src_hash="$(sha256sum "$SRC_CS" | awk '{print $1}')"
+
+    if [[ -x "$wsl_exe" && -f "$hash_file" ]]; then
+        local cached_hash
+        cached_hash="$(tr -d '\r\n' < "$hash_file")"
+        if [[ "$cached_hash" == "$src_hash" ]]; then
+            return 0
+        fi
+    fi
+
+    [[ -x "$CSC_EXE" ]] || die "Windows built-in csc.exe not found: $CSC_EXE"
+    mkdir -p "$wsl_state_dir"
+
+    local wsl_src_copy="${wsl_state_dir}/BkjWin.cs"
+    local win_src_copy="${win_state_dir}\\BkjWin.cs"
+    local tmp_name="bkj-win.$$.exe"
+    local wsl_exe_tmp="${wsl_state_dir}/${tmp_name}"
+    local win_exe_tmp="${win_state_dir}\\${tmp_name}"
+    cp "$SRC_CS" "$wsl_src_copy"
+    rm -f "$wsl_exe_tmp"
+
+    local build_out
+    if ! build_out="$("$CSC_EXE" \
+        /nologo \
+        /target:exe \
+        /optimize+ \
+        /utf8output \
+        "/out:${win_exe_tmp}" \
+        "/reference:${NET_WIN_DIR}\\WPF\\UIAutomationClient.dll" \
+        "/reference:${NET_WIN_DIR}\\WPF\\UIAutomationTypes.dll" \
+        "/reference:${NET_WIN_DIR}\\WPF\\WindowsBase.dll" \
+        "/reference:${NET_WIN_DIR}\\System.Drawing.dll" \
+        "/reference:${NET_WIN_DIR}\\System.Web.Extensions.dll" \
+        "$win_src_copy" </dev/null 2>&1)"; then
+        rm -f "$wsl_exe_tmp"
+        printf '%s\n' "$build_out" >&2
+        die "csc.exe compilation failed"
+    fi
+
+    [[ -f "$wsl_exe_tmp" ]] || die "compiled binary missing at $wsl_exe_tmp"
+    mv -f "$wsl_exe_tmp" "$wsl_exe"
+    chmod +x "$wsl_exe" 2>/dev/null || true
+    printf '%s\n' "$src_hash" > "$hash_file"
+}
+
+cmd_shot() {
+    local win_user="$1"
+    shift
+
+    local name=""
+    if [[ $# -eq 0 ]]; then
+        name="win-$(date +%Y%m%d-%H%M%S)"
+    elif [[ $# -eq 1 && "$1" != -* ]]; then
+        name="$1"
+    else
+        die "usage: bkj-win shot [name] (extra flags are disallowed)"
+    fi
+
+    name="${name%.png}"
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || die "invalid screenshot name '$name' (use simple filename characters only)"
+
+    local wsl_state_dir="/mnt/c/Users/${win_user}/.baekji-win"
+    local win_state_dir="C:\\Users\\${win_user}\\.baekji-win"
+    local wsl_exe="${wsl_state_dir}/bkj-win.exe"
+    local wsl_stage="${wsl_state_dir}/last-shot.png"
+    local win_stage="${win_state_dir}\\last-shot.png"
+
+    mkdir -p "$SHOT_DIR"
+    local rel_path="${SHOT_DIR}/${name}.png"
+    local abs_path
+    abs_path="$(pwd -P)/${rel_path}"
+
+    rm -f "$wsl_stage"
+    "$wsl_exe" --state-dir "$win_state_dir" shot --out "$win_stage" </dev/null
+    [[ -f "$wsl_stage" ]] || die "window screenshot was not created"
+    cp "$wsl_stage" "$abs_path"
+    rm -f "$wsl_stage"
+    [[ -f "$abs_path" ]] || die "failed to write screenshot at $rel_path"
+    printf '%s\n' "$rel_path"
+}
+
+main() {
+    local subcmd="${1:-help}"
+    shift || true
+
+    case "$subcmd" in
+        -h|--help|help)
+            usage
+            return 0
+            ;;
+        windows|target|status|snap|shot|focus|click|click-xy|fill|type|keys|close)
+            ;;
+        *)
+            die "unknown command: $subcmd (try: bkj-win --help)"
+            ;;
+    esac
+
+    local win_user wsl_exe win_state_dir
+    win_user="$(detect_win_user)"
+    ensure_compiled "$win_user"
+
+    wsl_exe="/mnt/c/Users/${win_user}/.baekji-win/bkj-win.exe"
+    win_state_dir="C:\\Users\\${win_user}\\.baekji-win"
+
+    if [[ "$subcmd" == "shot" ]]; then
+        cmd_shot "$win_user" "$@"
+    else
+        exec "$wsl_exe" --state-dir "$win_state_dir" "$subcmd" "$@" </dev/null
+    fi
+}
+
+main "$@"

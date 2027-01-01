@@ -218,6 +218,9 @@ providers:
 - [`examples/profiles.yaml`](examples/profiles.yaml): 멀티 프로바이더 프로파일과 HTTP 429 폴백 체인
 - [`examples/hooks.yaml`](examples/hooks.yaml): 선택형 0토큰 `pre_tool`, `post_edit` 셸 훅 (저장소별 `.baekji/hooks.yaml`도 지원)
 - [`examples/permissions.yaml`](examples/permissions.yaml): 선언적 `allow`, `ask`, `deny` 명령 접두사 규칙 (승인 카드에서 `[a]`를 누르면 자동 저장)
+- [`examples/web/`](examples/web/): WSL2 Windows Chrome CDP 래퍼(`bkj-web`), 권한 템플릿, 온디맨드 `web` 스킬
+- [`examples/tui/`](examples/tui/): 워크스페이스 격리 `tmux` 기반 대화형 REPL·TUI 제어 래퍼(`bkj-tui`), 권한 템플릿, `tui` 스킬
+- [`examples/win/`](examples/win/): Windows 내장 `csc.exe` + UIA 기반 단일 창 관찰·제어 래퍼(`bkj-win`), 권한 템플릿, `win` 스킬
 
 ## 워크스페이스 구조
 

@@ -1,0 +1,17 @@
+# Interactive terminal / REPL / TUI permission rules for `bkj-tui` (examples/tui/bkj-tui).
+# Merge into `~/.config/baekji/permissions.yaml` or `<repo>/.baekji/permissions.yaml`.
+# Precedence per command segment: deny > ask > allow.
+# Always invoke via `bkj-tui ...` (linked at `~/.local/bin/bkj-tui`) so prefix rules match reliably.
+
+allow:
+  - "bkj-tui list *"
+  - "bkj-tui snap *"
+  - "bkj-tui wait *"
+
+ask:
+  - "bkj-tui start *"
+  - "bkj-tui send *"
+  - "bkj-tui keys *"
+  - "bkj-tui stop *"
+
+deny: []

@@ -1,0 +1,22 @@
+# Windows native GUI (UIA) permission rules for `bkj-win` (examples/win/bkj-win).
+# Merge into `~/.config/baekji/permissions.yaml` or `<repo>/.baekji/permissions.yaml`.
+# Precedence per command segment: deny > ask > allow.
+# Always invoke via `bkj-win ...` (linked at `~/.local/bin/bkj-win`) so prefix rules match reliably.
+
+allow:
+  - "bkj-win windows *"
+  - "bkj-win status *"
+  - "bkj-win snap *"
+  - "bkj-win shot *"
+
+ask:
+  - "bkj-win target *"
+  - "bkj-win focus *"
+  - "bkj-win click *"
+  - "bkj-win click-xy *"
+  - "bkj-win fill *"
+  - "bkj-win type *"
+  - "bkj-win keys *"
+  - "bkj-win close *"
+
+deny: []
