@@ -98,7 +98,7 @@ Most coding agents keep adding layers: longer system prompts, dozens of overlapp
 
 ## Benchmarks
 
-External container benchmarks run through stock official Harbor 0.32.0 (`harbor run`) with official `task.toml` timeouts and resource limits; repository and behavioral micro suites run on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms with benchmark/GitHub hosts blocked and deterministic test oracles. Full run logs, excluded feature ablations, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,934 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
+External container benchmarks run through stock official Harbor 0.32.0 (`harbor run`) with official `task.toml` timeouts and resource limits; repository and behavioral micro suites run on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms with benchmark/GitHub hosts blocked and deterministic test oracles. Full run logs, excluded feature ablations, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,954 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ### 1. Footprint and 1-Turn Prompt Overhead (4 Harnesses)
 
@@ -149,6 +149,17 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 | GPT-6.3 Astra Extreme Long-Horizon (max, 25m) | 1 (2) | 0/1 (2/4) | 0/1 (2/4) | **-54.8%** | **-49.8%** | 32k–35k reasoning tok, $5.09 vs $10.13, 82.4k vs 182.4k peak, 65 vs 132 steps (-50.8%) |
 
 *\*Terminal-Bench 2.1 Verified Hard-30 ran serially (`-n 1`) task-by-task on stock Harbor 0.32.0 with 0 quota or infra errors (`baekji` 0.0.6 `musl` vs Harbor built-in `codex` 0.180.0 `musl` with read-only static binary and CA bundle mounts). Four tasks triggered symmetric 2:2 turn-1 upstream safety refusals (Codex refused `dna-assembly`, `protein-assembly`; `baekji` refused `feal-differential-cryptanalysis`, `feal-linear-cryptanalysis`), so both unfiltered 30/30 and executed 26/30 totals are shown. On L3, `codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total. GPT-6.3 Astra rows include strictly symmetric wire-effort runs only.*
+
+#### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): Early Prefix Checkpoint (10/63 Pairs, In Progress)
+
+Because GPT-6.3 Astra high consumes heavy reasoning tokens per task pair, we publish an unedited 10-pair early checkpoint within a single personal subscription's weekly quota budget (alphabetical prefix tasks 1–9 plus the non-root preflight canary `risk-scorer-replay`, 20 stock Harbor 0.32.0 serial runs, 0 infra or quota errors). Remaining tasks will resume from task 10 (`data-anonymization`) via `state.json` once quota resets.
+
+| Scope | Tasks (Runs) | baekji 0.0.7 (`musl`) | Codex CLI 0.180.0 (`musl`) | Steps Delta | Peak Context Delta | Cost Delta | Notes |
+| :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |
+| Unfiltered Early Prefix Checkpoint (10/63) | 10 (20) | 6/10 (60.0%) | 7/10 (70.0%) | **-36.8%** | **-33.7%** | **-40.0%** | McNemar p = 1.000; $14.46 vs $24.07; 296 vs 468 st |
+| Excl. Upstream Sequence-Label Bug (`atrx-vep-crispr`) | 9 (18) | **6/9 (66.7%)** | 6/9 (66.7%) | **-38.0%** | **-33.2%** | **-40.6%** | Exact 9/9 parity; shared PASS 6/6 cost **-44.3%** ($10.76 vs $19.32)* |
+
+*\*Upstream bug: [harbor-framework/terminal-bench#1646](https://github.com/harbor-framework/terminal-bench/issues/1646) and [PR #2852](https://github.com/harbor-framework/terminal-bench/pull/2852). Both arms passed `ctr-optimization` (48h real-time simulator, $2.88 vs $4.73), `cumulative-layout-shift` (`skills_dir`, $4.22 vs $9.22, -54.2%), and non-root `USER nobody` `risk-scorer-replay` ($1.07 vs $1.43). Full ledger: [agent-harness-lab Report 35](https://github.com/10o0o/agent-harness-lab/blob/main/docs/research/35-exp39-harbor-tb41-astra-high-canary10-2027.md).*
 
 ### Trade-Offs and Limitations
 

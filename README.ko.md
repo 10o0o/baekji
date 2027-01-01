@@ -98,7 +98,7 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 ## 벤치마크
 
-외부 컨테이너 공개 평가는 공식 Harbor 0.32.0(`harbor run`)과 공식 `task.toml` 타임아웃 및 리소스 규격 그대로 실행했습니다. 리포지토리와 행동 마이크로 평가는 동일 Linux `x86_64` 호스트의 격리 `bwrap`과 Docker 클린룸에서 외부 벤치마크와 GitHub 접근을 차단하고 결정론적 테스트로 채점했습니다. 누적 1,934회 원본 실행 로그, 제외한 기능 실험 기록, 제3자 재현용 공식 [Harbor 어댑터](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py)는 [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)에 공개되어 있습니다.
+외부 컨테이너 공개 평가는 공식 Harbor 0.32.0(`harbor run`)과 공식 `task.toml` 타임아웃 및 리소스 규격 그대로 실행했습니다. 리포지토리와 행동 마이크로 평가는 동일 Linux `x86_64` 호스트의 격리 `bwrap`과 Docker 클린룸에서 외부 벤치마크와 GitHub 접근을 차단하고 결정론적 테스트로 채점했습니다. 누적 1,954회 원본 실행 로그, 제외한 기능 실험 기록, 제3자 재현용 공식 [Harbor 어댑터](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py)는 [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)에 공개되어 있습니다.
 
 ### 1. 기초 체급과 최소 1턴 프롬프트 고정 비용 (4종 하네스 비교)
 
@@ -149,6 +149,17 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 | GPT-6.3 Astra 극한 장기 추론 (max, 25분) | 1 (2) | 0/1 (2/4) | 0/1 (2/4) | **-54.8%** | **-49.8%** | 32k–35k 추론 토큰, $5.09 vs $10.13, 피크 82.4k vs 182.4k, 스텝 65 vs 132 (-50.8%) |
 
 *\*Terminal-Bench 2.1 Verified Hard-30은 공식 Harbor 0.32.0에서 `-n 1` 과제 단위 직렬 교차로 쿼터와 인프라 오류 0건 완주했습니다(`baekji` 0.0.6 `musl` vs Harbor 내장 `codex` 0.180.0 `musl` 읽기 전용 정적 바이너리와 CA 번들 마운트). 4문항에서 상위 모델 안전정책 1턴 거절이 2:2 대칭(Codex `dna-assembly`, `protein-assembly`; `baekji` `feal-differential-cryptanalysis`, `feal-linear-cryptanalysis`)으로 발생해 무편집 30/30과 실수행 26/30을 나란히 병기했습니다. L3의 `codex exec resume`은 `turn.completed`에 세션 전체 누적 토큰을 출력하므로 최종 3턴 누계 기준으로 비교했습니다. GPT-6.3 Astra 행은 동일 와이어 강도의 대칭 실측만 포함합니다.*
+
+#### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): Early Prefix Checkpoint (10/63쌍, 진행 중)
+
+문항 쌍당 높은 GPT-6.3 Astra high 추론 토큰 소모로 인해, 개인 단일 구독의 주간 쿼터 한도 안에서 무편집 10쌍 체크포인트(알파벳순 앞 9문항 + 비루트 사전 카나리아 `risk-scorer-replay`, 순정 Harbor 0.32.0 직렬 20런, 인프라와 쿼터 오류 0건)를 우선 공개합니다. 나머지 문항은 쿼터 회복 시 `state.json` 체크포인트(10번 문항 `data-anonymization`)부터 이어서 완주할 예정입니다.
+
+| 범위 | 과제 (런) | baekji 0.0.7 (`musl`) | Codex CLI 0.180.0 (`musl`) | 스텝 격차 | 피크 컨텍스트 격차 | 비용 격차 | 비고 |
+| :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |
+| 무편집 선행 체크포인트 (10/63쌍) | 10 (20) | 6/10 (60.0%) | 7/10 (70.0%) | **-36.8%** | **-33.7%** | **-40.0%** | McNemar p = 1.000, $14.46 vs $24.07, 296 vs 468 st |
+| 업스트림 서열 라벨 버그(`atrx-vep-crispr`) 제외 | 9 (18) | **6/9 (66.7%)** | 6/9 (66.7%) | **-38.0%** | **-33.2%** | **-40.6%** | 9/9 전 문항 동률, 공동 통과 6/6 비용 **-44.3%** ($10.76 vs $19.32)* |
+
+*\*업스트림 버그: [harbor-framework/terminal-bench#1646](https://github.com/harbor-framework/terminal-bench/issues/1646), [PR #2852](https://github.com/harbor-framework/terminal-bench/pull/2852). 48시간 실시간 시뮬레이터 `ctr-optimization` (양군 PASS, $2.88 vs $4.73), `skills_dir` 문항 `cumulative-layout-shift` (양군 PASS, $4.22 vs $9.22, -54.2%), 비루트 `USER nobody` `risk-scorer-replay` (양군 PASS, $1.07 vs $1.43)를 포함합니다. 상세 원장: [agent-harness-lab 리포트 35](https://github.com/10o0o/agent-harness-lab/blob/main/docs/research/35-exp39-harbor-tb41-astra-high-canary10-2027.md).*
 
 ### 한계와 트레이드오프
 
