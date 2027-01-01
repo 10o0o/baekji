@@ -98,7 +98,7 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 ## 벤치마크
 
-외부 컨테이너 공개 평가는 공식 Harbor 0.32.0(`harbor run`)과 공식 `task.toml` 타임아웃 및 리소스 규격 그대로 실행했습니다. 리포지토리와 행동 마이크로 평가는 동일 Linux `x86_64` 호스트의 격리 `bwrap`과 Docker 클린룸에서 외부 벤치마크와 GitHub 접근을 차단하고 결정론적 테스트로 채점했습니다. 누적 1,874회 원본 실행 로그, 제외한 기능 실험 기록, 제3자 재현용 공식 [Harbor 어댑터](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py)는 [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)에 공개되어 있습니다.
+외부 컨테이너 공개 평가는 공식 Harbor 0.32.0(`harbor run`)과 공식 `task.toml` 타임아웃 및 리소스 규격 그대로 실행했습니다. 리포지토리와 행동 마이크로 평가는 동일 Linux `x86_64` 호스트의 격리 `bwrap`과 Docker 클린룸에서 외부 벤치마크와 GitHub 접근을 차단하고 결정론적 테스트로 채점했습니다. 누적 1,934회 원본 실행 로그, 제외한 기능 실험 기록, 제3자 재현용 공식 [Harbor 어댑터](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py)는 [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)에 공개되어 있습니다.
 
 ### 1. 기초 체급과 최소 1턴 프롬프트 고정 비용 (4종 하네스 비교)
 
@@ -108,10 +108,10 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 | 하네스 | 런타임 스택 | 콜드 기동 (중앙값 / p95) | 콜드 최대 RSS | 설치 크기 (주 바이너리) | 외부 런타임 / npm | 1턴 프롬프트 고정 비용 (DeepSeek / GPT-6.2) |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: |
-| **baekji** (0.0.5) | Native Rust (ELF) | **1.9 ms** / 2.3 ms | **5.3 MB** | **9.3 MB** (9.3 MB) | 0 / 0 | **1,345** / **1,101** tok (1.00x) |
-| opencode (v2.6.7) | Bundled Bun/JS ELF | 48.0 ms / 49.9 ms | 84.4 MB | 258.7 MB (258.7 MB) | 0 / 0 | 5,459 tok (4.06x) / - |
-| codex-cli (0.180.0) | Node 런처 + Rust/musl | 77.9 ms / 81.3 ms | 59.1 MB | 416.2 MB (302.7 MB) | 1 (Node) / 1 | - / 12,067 tok (10.96x) |
-| dsh (0.4.0-rc.2) | Node.js + npm 트리 | 115.8 ms / 117.9 ms | 77.5 MB | 738.8 MB (0.0 MB) | 1 (Node) / 824 | 5,067 tok (3.77x) / - |
+| **baekji** (0.0.7) | Native Rust (ELF) | **1.9 ms** / 2.3 ms | **5.4 MB** | **9.5 MB** (9.5 MB) | 0 / 0 | **1,346** / **1,100** tok (1.00x) |
+| opencode (v2.6.7) | Bundled Bun/JS ELF | 49.4 ms / 51.8 ms | 84.4 MB | 258.7 MB (258.7 MB) | 0 / 0 | 5,457 tok (4.05x) / - |
+| codex-cli (0.180.0) | Node 런처 + Rust/musl | 80.2 ms / 82.4 ms | 59.1 MB | 416.2 MB (302.7 MB) | 1 (Node) / 1 | - / 12,070 tok (10.97x) |
+| dsh (0.4.0-rc.2) | Node.js + npm 트리 | 115.3 ms / 119.0 ms | 77.6 MB | 738.8 MB (0.0 MB) | 1 (Node) / 824 | 5,064 tok (3.76x) / - |
 
 ### 2. 모델별 제조사 공식 하네스 정면 비교
 
@@ -137,6 +137,8 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 | 스위트 | 과제 (런) | baekji 통과 | Codex CLI 통과 | 피크 컨텍스트 격차 | 비용 격차 | 비고 |
 | :--- | :---: | :---: | :---: | ---: | ---: | :--- |
+| **Terminal-Bench 2.1 Verified Hard-30** (제1 메인, Harbor 0.32.0, 무편집 30/30, GPT-6.2 Sol medium) | 30 (60) | **26/30 (86.7%)** | 25/30 (83.3%) | **-39.1%** | **-7.0%** | McNemar p = 1.000, $3.39 vs $3.64, 실행 +30.9% (Codex `unified_exec` + `code-mode`)* |
+| Terminal-Bench 2.1 Hard-30: 상위 모델 1턴 안전 거절 4문항 제외 (실수행 26/30쌍) | 26 (52) | **24/26 (92.3%)** | 23/26 (88.5%) | **-40.6%** | **-11.5%** | 2:2 1턴 거절 제외 (`baekji` 단독 1, `codex` 단독 0), 공동 통과 23/23 피크 **-44.3%**, 비용 **-20.8%** |
 | 고난도 변별 9과제 (GPT-6.2 Sol, medium) | 9 (18) | 5/9 (55.6%) | 5/9 (55.6%) | **-42.2%** | **-36.1%** | 공통 통과 구간 비용 -50.2% |
 | 풀스택 3계층 자동 검사 (GPT-6.2 Sol, medium) | 4 (8) | 4/4 (100%) | 4/4 (100%) | **-53.7%** | **-28.6%** | 총시간 -7.0%, 스텝 -26.7% |
 | Rust 타깃 검증 (GPT-6.2 Sol, medium) | 3 (6) | 3/3 (100%) | 3/3 (100%) | **-56.3%** | **-23.0%** | 고정 오버헤드 56배 축소 |
@@ -146,13 +148,13 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 | GPT-6.3 Astra 고난도 4과제 구제 및 중립 xarray (medium, high) | 4 + 1 (18) | medium 0/4, 중립 18/18 | medium 0/4, 중립 18/18 | **-37.9%–-40.0%** | **-27.9%–-38.9%** | 대칭 실측 기준, 스텝 -19.3%–-32.7% |
 | GPT-6.3 Astra 극한 장기 추론 (max, 25분) | 1 (2) | 0/1 (2/4) | 0/1 (2/4) | **-54.8%** | **-49.8%** | 32k–35k 추론 토큰, $5.09 vs $10.13, 피크 82.4k vs 182.4k, 스텝 65 vs 132 (-50.8%) |
 
-*\*`codex exec resume`은 `turn.completed`에 세션 전체 누적 토큰을 출력하므로 최종 3턴 누계 기준으로 비교했습니다. GPT-6.3 Astra 행은 동일 와이어 강도의 대칭 실측만 포함합니다.*
+*\*Terminal-Bench 2.1 Verified Hard-30은 공식 Harbor 0.32.0에서 `-n 1` 과제 단위 직렬 교차로 쿼터와 인프라 오류 0건 완주했습니다(`baekji` 0.0.6 `musl` vs Harbor 내장 `codex` 0.180.0 `musl` 읽기 전용 정적 바이너리와 CA 번들 마운트). 4문항에서 상위 모델 안전정책 1턴 거절이 2:2 대칭(Codex `dna-assembly`, `protein-assembly`; `baekji` `feal-differential-cryptanalysis`, `feal-linear-cryptanalysis`)으로 발생해 무편집 30/30과 실수행 26/30을 나란히 병기했습니다. L3의 `codex exec resume`은 `turn.completed`에 세션 전체 누적 토큰을 출력하므로 최종 3턴 누계 기준으로 비교했습니다. GPT-6.3 Astra 행은 동일 와이어 강도의 대칭 실측만 포함합니다.*
 
 ### 한계와 트레이드오프
 
-인간 검수를 거친 114개 공개 과제(Terminal-Bench 2.1 Verified Full-89 + Senior SWE-bench Full-25, 228런, 프로바이더 100% 일치, HTTP 429 0건)에서 `baekji`는 824개 npm 패키지로 구성된 DeepSeek 공식 하네스(`dsh`)와 통계적 동률을 기록했습니다(83/114 vs 79/114, McNemar p = 0.481). 동시에 순수 실행 시간은 8.2%(Harbor TB-2.1 Full-89 기준 -16.8%), 평균 피크 컨텍스트는 24.0%(TB-2.1 Full-89 기준 -31.3%), 총비용은 37.0%($3.57 vs $5.67) 줄였습니다.
+인간 검수를 거친 114개 DeepSeek 공개 과제(Terminal-Bench 2.1 Verified Full-89 + Senior SWE-bench Full-25, 228런, 프로바이더 100% 일치, HTTP 429 0건)에서 `baekji`는 824개 npm 패키지로 구성된 DeepSeek 공식 하네스(`dsh`)와 통계적 동률을 기록했습니다(83/114 vs 79/114, McNemar p = 0.481). 동시에 순수 실행 시간은 8.2%(Harbor TB-2.1 Full-89 기준 -16.8%), 평균 피크 컨텍스트는 24.0%(TB-2.1 Full-89 기준 -31.3%), 총비용은 37.0%($3.57 vs $5.67) 줄였습니다. 공식 Harbor Terminal-Bench 2.1 Verified Hard-30(GPT-6.2 Sol medium, 직렬 60런)에서도 무편집 26/30 vs 25/30(2:2 1턴 안전 거절 제외 24/26 vs 23/26, McNemar p = 1.000)으로 동률 우세를 유지하며 피크 컨텍스트를 39.1%–40.6%, API 환산 비용을 7.0%–11.5%(공동 통과 23쌍 기준 -20.8%) 절감했습니다.
 
-트레이드오프와 한계도 그대로 공개합니다. 첫째, 89–126과제 규모에서 2–4문항 통과 차이는 표본 오차 범위 안(p = 0.36–0.79)이므로, 재현 가능한 우위는 정확도보다 비용, 컨텍스트, 실행 효율에 있습니다. 둘째, Senior SWE-bench Full-25에서는 `--max-steps 200`으로 심층 탐색을 허용하면서 통과가 8/25에서 11/25로 올랐지만 실행 시간은 11.3%(15,305.7초 vs 13,745.8초) 늘었습니다. 셋째, Terminal-Bench 2.1 Full-89에서 장기 실행 4문항(`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`)은 양군 모두 공식 `task.toml` 타임아웃에 걸렸고, `dsh` 단독 통과 6문항(`gcode-to-text`는 `baekji` 0.0.6 멀티모달 `read` 지원 상태에서도 단발 실패)과 `baekji` 단독 통과 8문항(`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`)이 갈렸습니다. GPT-6.2 Sol 3턴과 극한 과제에서는 Codex CLI의 `unified_exec` 중첩 실행이 17%–27% 빨랐지만 `baekji`는 비용 11%–33%, 피크 컨텍스트 36%–52%를 절감했습니다.
+트레이드오프와 한계도 그대로 공개합니다. 첫째, 26–126과제 규모에서 1–4문항 통과 차이는 표본 오차 범위 안(p = 0.36–1.00)이므로, 재현 가능한 우위는 정확도보다 비용, 컨텍스트, 실행 효율에 있습니다. 둘째, Senior SWE-bench Full-25에서는 `--max-steps 200`으로 심층 탐색을 허용하면서 통과가 8/25에서 11/25로 올랐지만 실행 시간은 11.3%(15,305.7초 vs 13,745.8초) 늘었습니다. 셋째, Terminal-Bench 2.1 Full-89에서 장기 실행 4문항(`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`)은 양군 모두 공식 `task.toml` 타임아웃에 걸렸고, `dsh` 단독 통과 6문항(`gcode-to-text`는 `baekji` 0.0.6 멀티모달 `read` 지원 상태에서도 단발 실패)과 `baekji` 단독 통과 8문항(`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`)이 갈렸습니다. 넷째, GPT-6.2 Sol 전 구간(TB-2.1 Hard-30, 3턴 L3, 극한 3과제)에서 Codex CLI는 `unified_exec`와 `code-mode` 다중 명령 체이닝으로 벽시계 시간이 17%–27% 빨랐고(Hard-30 무편집 `baekji` +30.9%, 실수행 26/30 +26.2%), `baekji`는 피크 컨텍스트 36%–52%, 비용 7%–33%를 줄였습니다.
 
 이 실측 결과는 UC Berkeley의 [HarnessTax 논문](https://arxiv.org/abs/2612.05657)과 방향이 같습니다. 무거운 프롬프트와 도구 계층, 다중 에이전트 조율은 해결률 향상 없이 2–5배의 고정 비용만 누적시킵니다. 원본 실행 로그, 제외한 기능 실험(백그라운드 자동 검증, 15초 미만 조기 비동기 분리, 자동 `/plan`, 로컬 코드 실행 모드, 자동 3단 모델 승격), 공식 Harbor 재현 스크립트 전체는 [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)에서 확인할 수 있습니다.
 

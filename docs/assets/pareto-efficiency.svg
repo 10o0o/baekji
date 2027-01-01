@@ -43,6 +43,10 @@
   <line x1="82" y1="124" x2="82" y2="404" stroke="#94a3b8" stroke-width="1.2"/>
   <line x1="82" y1="404" x2="458" y2="404" stroke="#94a3b8" stroke-width="1.2"/>
   <text x="270.0" y="440" text-anchor="middle" class="muted">Mean Cost per Task (USD, lower is better)</text>
+  <line x1="212.4" y1="170.8" x2="203.3" y2="161.2" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,2"/>
+  <rect x="206.9" y="165.3" width="11" height="11" rx="2" fill="#0f766e" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="203.3" cy="161.2" r="6.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="223.9" y="187.2" text-anchor="middle" class="badge" fill="#0f172a">TB-2.1 Hard-30</text>
   <line x1="297.0" y1="248.3" x2="219.5" y2="248.3" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,2"/>
   <rect x="291.5" y="242.8" width="11" height="11" rx="2" fill="#0f766e" stroke="#ffffff" stroke-width="1.2"/>
   <circle cx="219.5" cy="248.3" r="6.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>

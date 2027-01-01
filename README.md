@@ -98,7 +98,7 @@ Most coding agents keep adding layers: longer system prompts, dozens of overlapp
 
 ## Benchmarks
 
-External container benchmarks run through stock official Harbor 0.32.0 (`harbor run`) with official `task.toml` timeouts and resource limits; repository and behavioral micro suites run on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms with benchmark/GitHub hosts blocked and deterministic test oracles. Full run logs, excluded feature ablations, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,874 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
+External container benchmarks run through stock official Harbor 0.32.0 (`harbor run`) with official `task.toml` timeouts and resource limits; repository and behavioral micro suites run on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms with benchmark/GitHub hosts blocked and deterministic test oracles. Full run logs, excluded feature ablations, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,934 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ### 1. Footprint and 1-Turn Prompt Overhead (4 Harnesses)
 
@@ -108,10 +108,10 @@ Measured under identical cleanroom conditions: 15-run `--version` median, `/usr/
 
 | Harness | Runtime Stack | Cold Start (Median / p95) | Cold Peak RSS | Install Size (Binary) | External Runtimes / npm | 1-Turn Prompt Overhead (DeepSeek / GPT-6.2) |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: |
-| **baekji** (0.0.5) | Native Rust (ELF) | **1.9 ms** / 2.3 ms | **5.3 MB** | **9.3 MB** (9.3 MB) | 0 / 0 | **1,345** / **1,101** tok (1.00x) |
-| opencode (v2.6.7) | Bundled Bun/JS ELF | 48.0 ms / 49.9 ms | 84.4 MB | 258.7 MB (258.7 MB) | 0 / 0 | 5,459 tok (4.06x) / - |
-| codex-cli (0.180.0) | Node launcher + Rust/musl | 77.9 ms / 81.3 ms | 59.1 MB | 416.2 MB (302.7 MB) | 1 (Node) / 1 | - / 12,067 tok (10.96x) |
-| dsh (0.4.0-rc.2) | Node.js + npm tree | 115.8 ms / 117.9 ms | 77.5 MB | 738.8 MB (0.0 MB) | 1 (Node) / 824 | 5,067 tok (3.77x) / - |
+| **baekji** (0.0.7) | Native Rust (ELF) | **1.9 ms** / 2.3 ms | **5.4 MB** | **9.5 MB** (9.5 MB) | 0 / 0 | **1,346** / **1,100** tok (1.00x) |
+| opencode (v2.6.7) | Bundled Bun/JS ELF | 49.4 ms / 51.8 ms | 84.4 MB | 258.7 MB (258.7 MB) | 0 / 0 | 5,457 tok (4.05x) / - |
+| codex-cli (0.180.0) | Node launcher + Rust/musl | 80.2 ms / 82.4 ms | 59.1 MB | 416.2 MB (302.7 MB) | 1 (Node) / 1 | - / 12,070 tok (10.97x) |
+| dsh (0.4.0-rc.2) | Node.js + npm tree | 115.3 ms / 119.0 ms | 77.6 MB | 738.8 MB (0.0 MB) | 1 (Node) / 824 | 5,064 tok (3.76x) / - |
 
 ### 2. Head-to-Head vs. First-Party Official Harnesses
 
@@ -137,6 +137,8 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 
 | Suite | Tasks (Runs) | baekji Pass | Codex CLI Pass | Peak Context Delta | Cost Delta | Notes |
 | :--- | :---: | :---: | :---: | ---: | ---: | :--- |
+| **Terminal-Bench 2.1 Verified Hard-30** (Primary, Harbor 0.32.0, Unfiltered 30/30, GPT-6.2 Sol medium) | 30 (60) | **26/30 (86.7%)** | 25/30 (83.3%) | **-39.1%** | **-7.0%** | McNemar p = 1.000; $3.39 vs $3.64; exec +30.9% (Codex `unified_exec` + `code-mode`)* |
+| Terminal-Bench 2.1 Hard-30: Excl. 4 Turn-1 Upstream Safety Refusals (26/30 Executed Engineering Pairs) | 26 (52) | **24/26 (92.3%)** | 23/26 (88.5%) | **-40.6%** | **-11.5%** | Excl. 2:2 turn-1 refusals (`baekji`-only 1, `codex`-only 0); shared PASS 23/23 peak **-44.3%**, cost **-20.8%** |
 | Hard-9 Discriminating (GPT-6.2 Sol, medium) | 9 (18) | 5/9 (55.6%) | 5/9 (55.6%) | **-42.2%** | **-36.1%** | -50.2% cost on common passes |
 | Fullstack 3-Layer Checks (GPT-6.2 Sol, medium) | 4 (8) | 4/4 (100%) | 4/4 (100%) | **-53.7%** | **-28.6%** | -7.0% wall-clock, -26.7% steps |
 | Rust Target Validation (GPT-6.2 Sol, medium) | 3 (6) | 3/3 (100%) | 3/3 (100%) | **-56.3%** | **-23.0%** | 56x lower fixed overhead |
@@ -146,13 +148,13 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 | GPT-6.3 Astra Hard-4 Rescue and Neutral xarray (medium, high) | 4 + 1 (18) | Medium 0/4; neutral 18/18 | Medium 0/4; neutral 18/18 | **-37.9% to -40.0%** | **-27.9% to -38.9%** | Symmetric runs only; steps -19.3% to -32.7% |
 | GPT-6.3 Astra Extreme Long-Horizon (max, 25m) | 1 (2) | 0/1 (2/4) | 0/1 (2/4) | **-54.8%** | **-49.8%** | 32k–35k reasoning tok, $5.09 vs $10.13, 82.4k vs 182.4k peak, 65 vs 132 steps (-50.8%) |
 
-*\*`codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total. GPT-6.3 Astra rows include strictly symmetric wire-effort runs only.*
+*\*Terminal-Bench 2.1 Verified Hard-30 ran serially (`-n 1`) task-by-task on stock Harbor 0.32.0 with 0 quota or infra errors (`baekji` 0.0.6 `musl` vs Harbor built-in `codex` 0.180.0 `musl` with read-only static binary and CA bundle mounts). Four tasks triggered symmetric 2:2 turn-1 upstream safety refusals (Codex refused `dna-assembly`, `protein-assembly`; `baekji` refused `feal-differential-cryptanalysis`, `feal-linear-cryptanalysis`), so both unfiltered 30/30 and executed 26/30 totals are shown. On L3, `codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total. GPT-6.3 Astra rows include strictly symmetric wire-effort runs only.*
 
 ### Trade-Offs and Limitations
 
-Across the 114 human-verified public tasks (Terminal-Bench 2.1 Verified Full-89 plus Senior SWE-bench Full-25, 228 runs, 100% provider-matched, 0 HTTP 429), `baekji` matches DeepSeek's 824-package first-party harness within statistical variance (83/114 vs 79/114, McNemar p = 0.481) while reducing execution time by 8.2% (-16.8% on Harbor TB-2.1 Full-89), average peak context by 24.0% (-31.3% on TB-2.1 Full-89), and total cost by 37.0% ($3.57 vs $5.67).
+Across the 114 human-verified public DeepSeek tasks (Terminal-Bench 2.1 Verified Full-89 plus Senior SWE-bench Full-25, 228 runs, 100% provider-matched, 0 HTTP 429), `baekji` matches DeepSeek's 824-package first-party harness within statistical variance (83/114 vs 79/114, McNemar p = 0.481) while reducing execution time by 8.2% (-16.8% on Harbor TB-2.1 Full-89), average peak context by 24.0% (-31.3% on TB-2.1 Full-89), and total cost by 37.0% ($3.57 vs $5.67). On Terminal-Bench 2.1 Verified Hard-30 (GPT-6.2 Sol medium, 60 serial stock Harbor runs), `baekji` similarly reached 26/30 vs 25/30 unfiltered (24/26 vs 23/26 excluding 2:2 turn-1 safety refusals, McNemar p = 1.000) while cutting peak context by 39.1%–40.6% and API-equivalent cost by 7.0%–11.5% (-20.8% on the 23 shared passes).
 
-Trade-offs remain transparent. First, pass-rate differences of 2 to 4 tasks at n = 89–126 are within sampling noise (p = 0.36–0.79), so the reproducible advantage is efficiency and footprint rather than claimed accuracy superiority. Second, on Senior SWE-bench Full-25, allowing up to `--max-steps 200` lifted passes from 8/25 to 11/25 at +11.3% execution time (15,305.7s vs 13,745.8s). Third, on Terminal-Bench 2.1 Full-89, both arms still hit official `task.toml` timeouts on 4 long-horizon tasks (`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`), and `dsh` won 6 exclusive tasks including `gcode-to-text` (single-shot failure even with `baekji` 0.0.6 multimodal `read`) while `baekji` won 8 exclusive tasks (`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`). On GPT-6.2 Sol 3-turn and extreme tasks, Codex CLI's native `unified_exec` overlap finished 17%–27% faster while `baekji` cut cost by 11%–33% and peak context by 36%–52%.
+Trade-offs remain transparent. First, pass-rate differences of 1 to 4 tasks at n = 26–126 are within sampling noise (p = 0.36–1.00), so the reproducible advantage is efficiency and footprint rather than claimed accuracy superiority. Second, on Senior SWE-bench Full-25, allowing up to `--max-steps 200` lifted passes from 8/25 to 11/25 at +11.3% execution time (15,305.7s vs 13,745.8s). Third, on Terminal-Bench 2.1 Full-89, both arms still hit official `task.toml` timeouts on 4 long-horizon tasks (`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`), and `dsh` won 6 exclusive tasks including `gcode-to-text` (single-shot failure even with `baekji` 0.0.6 multimodal `read`) while `baekji` won 8 exclusive tasks (`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`). Fourth, across GPT-6.2 Sol suites (TB-2.1 Hard-30, 3-turn L3, and extreme 3-task runs), Codex CLI finished 17%–27% faster on wall-clock (`baekji` +30.9% on Hard-30 unfiltered, +26.2% on executed 26/30) via native `unified_exec` and `code-mode` multi-command chaining, while `baekji` cut peak context by 36%–52% and cost by 7%–33%.
 
 These results align with UC Berkeley's [HarnessTax paper](https://arxiv.org/abs/2612.05657): heavy prompt layers, tool bloat, and multi-agent coordination often add 2–5x fixed overhead without reliably lifting solve rates. Full run logs, excluded feature ablations (background auto-verify, sub-15s async detach, automatic `/plan`, local code-execution mode, automatic 3-tier model escalation), and official Harbor reproduction scripts are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
