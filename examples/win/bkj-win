@@ -29,11 +29,12 @@ Observation Commands (allow):
   shot [name]            Capture ONLY the pinned window to `.baekji/tmp/<name>.png` and print relative path
 
 Control Commands (ask):
-  target <hwnd|substr>   Pin a single target window into target.json (errors if multiple match)
+  target <0xHWND|pid:N|proc:NAME|substr>
+                         Pin a single target window into target.json (errors if multiple match)
   focus                  Restore (if minimized) and foreground the pinned window
   click <@uN>            Invoke UIA pattern (Invoke/Toggle/Select/Expand) or focus-guarded mouse fallback
-  click-xy <rx> <ry> [--double|--right]
-                         Click window-relative coordinate (strictly bounded inside pinned window)
+  click-xy <rx|0..1> <ry|0..1> [--double|--right]
+                         Click window-relative pixel or 0.0-1.0 ratio coordinate inside pinned window
   fill <@uN> <text>      Fill control via ValuePattern or IME-safe Unicode SendInput (refuses passwords)
   type <text>            Type UTF-16 text into focused pinned window via Unicode SendInput
   keys <key_or_combo...> Send window-scoped keys (Enter, Ctrl+S, Alt+F4...; blocks OS-global Win+ keys)

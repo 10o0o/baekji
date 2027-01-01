@@ -44,6 +44,11 @@ namespace BkjWinApp
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_UNICODE = 0x0004;
+        private const uint MAPVK_VK_TO_VSC = 0;
+
+        private const int KEY_FRAME_HOLD_MS = 35;
+        private const int MAX_SHOT_LONG_EDGE = 1600;
+        private const int MAX_SHOT_BYTES = 4 * 1024 * 1024;
 
         private const ushort VK_BACK = 0x08;
         private const ushort VK_TAB = 0x09;
@@ -179,6 +184,9 @@ namespace BkjWinApp
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -389,16 +397,31 @@ namespace BkjWinApp
             return info;
         }
 
+        private static bool IsCloakedUwpShellHost(string procName)
+        {
+            if (String.IsNullOrEmpty(procName)) return false;
+            string p = procName.ToLowerInvariant();
+            return p == "applicationframehost"
+                || p == "textinputhost"
+                || p == "searchhost"
+                || p == "startmenuexperiencehost"
+                || p == "shellexperiencehost"
+                || p == "lockapp"
+                || p == "systemsettings"
+                || p == "widgets"
+                || p == "widgetboard";
+        }
+
         private static List<WindowInfo> EnumVisibleWindows()
         {
             List<WindowInfo> list = new List<WindowInfo>();
             EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
             {
                 if (!IsWindowVisible(hwnd)) return true;
-                if (IsWindowCloaked(hwnd)) return true;
-                if (GetWindowTextLength(hwnd) <= 0) return true;
                 WindowInfo info = InspectWindow(hwnd);
                 if (info == null || info.Minimized || info.W < 40 || info.H < 20) return true;
+                if (IsWindowCloaked(hwnd) && IsCloakedUwpShellHost(info.ProcessName)) return true;
+                if (String.IsNullOrEmpty(info.Title)) return true;
                 if (String.Equals(info.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase)
                     && String.Equals(info.Title, "Program Manager", StringComparison.OrdinalIgnoreCase))
                 {
@@ -408,6 +431,50 @@ namespace BkjWinApp
                 return true;
             }, IntPtr.Zero);
             return list;
+        }
+
+        private static List<WindowInfo> EnumWindowsByPidOrProc(uint? filterPid, string filterProc)
+        {
+            List<WindowInfo> exact = new List<WindowInfo>();
+            List<WindowInfo> partial = new List<WindowInfo>();
+            string normProc = null;
+            if (!String.IsNullOrEmpty(filterProc))
+            {
+                normProc = filterProc.Trim();
+                if (normProc.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    normProc = normProc.Substring(0, normProc.Length - 4);
+                }
+            }
+
+            EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hwnd)) return true;
+                WindowInfo info = InspectWindow(hwnd);
+                if (info == null || info.W < 40 || info.H < 20) return true;
+                if (IsWindowCloaked(hwnd) && IsCloakedUwpShellHost(info.ProcessName)) return true;
+
+                if (filterPid.HasValue)
+                {
+                    if (info.Pid == filterPid.Value) exact.Add(info);
+                    return true;
+                }
+
+                if (!String.IsNullOrEmpty(normProc))
+                {
+                    if (String.Equals(info.ProcessName, normProc, StringComparison.OrdinalIgnoreCase))
+                    {
+                        exact.Add(info);
+                    }
+                    else if (info.ProcessName.IndexOf(normProc, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        partial.Add(info);
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return exact.Count > 0 ? exact : partial;
         }
 
         private static string FormatWindowLine(WindowInfo w)
@@ -478,7 +545,7 @@ namespace BkjWinApp
         {
             if (args.Count == 0)
             {
-                Console.Error.WriteLine("bkj-win: usage: bkj-win target <0xHWND|title-substr>");
+                Console.Error.WriteLine("bkj-win: usage: bkj-win target <0xHWND|pid:<pid>|proc:<name>|title-substr>");
                 return 1;
             }
 
@@ -500,6 +567,51 @@ namespace BkjWinApp
                     return 1;
                 }
             }
+            else if (query.StartsWith("pid:", StringComparison.OrdinalIgnoreCase))
+            {
+                uint pidVal;
+                string rawPid = query.Substring(4).Trim();
+                if (!uint.TryParse(rawPid, NumberStyles.Integer, CultureInfo.InvariantCulture, out pidVal) || pidVal == 0)
+                {
+                    Console.Error.WriteLine(String.Format("bkj-win: invalid pid selector '{0}' (expected pid:<number>)", query));
+                    return 1;
+                }
+                List<WindowInfo> matches = EnumWindowsByPidOrProc(pidVal, null);
+                if (matches.Count == 0)
+                {
+                    Console.Error.WriteLine(String.Format("bkj-win: no visible top-level window found for pid={0}", pidVal));
+                    return 1;
+                }
+                if (matches.Count > 1)
+                {
+                    Console.Error.WriteLine(String.Format("bkj-win: multiple windows found for pid={0}. Specify exact 0xHWND:", pidVal));
+                    for (int i = 0; i < matches.Count; i++) Console.Error.WriteLine("  " + FormatWindowLine(matches[i]));
+                    return 1;
+                }
+                chosen = matches[0];
+            }
+            else if (query.StartsWith("proc:", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawProc = query.Substring(5).Trim();
+                if (String.IsNullOrEmpty(rawProc))
+                {
+                    Console.Error.WriteLine("bkj-win: proc: selector requires a process name (e.g. proc:Notepad)");
+                    return 1;
+                }
+                List<WindowInfo> matches = EnumWindowsByPidOrProc(null, rawProc);
+                if (matches.Count == 0)
+                {
+                    Console.Error.WriteLine(String.Format("bkj-win: no visible top-level window found for proc '{0}' (run: bkj-win windows)", rawProc));
+                    return 1;
+                }
+                if (matches.Count > 1)
+                {
+                    Console.Error.WriteLine(String.Format("bkj-win: multiple windows match proc '{0}'. Specify exact 0xHWND or pid:<pid>:", rawProc));
+                    for (int i = 0; i < matches.Count; i++) Console.Error.WriteLine("  " + FormatWindowLine(matches[i]));
+                    return 1;
+                }
+                chosen = matches[0];
+            }
             else
             {
                 List<WindowInfo> all = EnumVisibleWindows();
@@ -514,7 +626,7 @@ namespace BkjWinApp
 
                 if (matches.Count == 0)
                 {
-                    Console.Error.WriteLine(String.Format("bkj-win: no visible window title matches '{0}' (run: bkj-win windows)", query));
+                    Console.Error.WriteLine(String.Format("bkj-win: no visible window title matches '{0}' (run: bkj-win windows, or use proc:<name> / pid:<pid>)", query));
                     return 1;
                 }
                 if (matches.Count > 1)
@@ -1351,20 +1463,50 @@ namespace BkjWinApp
             return 0;
         }
 
+        private static bool TryParseCoordToken(string raw, int dimSize, string axisName, out int resolvedPx, out string err)
+        {
+            resolvedPx = 0;
+            err = null;
+            string s = raw.Trim();
+            if (s.IndexOf('.') >= 0)
+            {
+                double ratio;
+                if (!double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out ratio)
+                    || double.IsNaN(ratio) || double.IsInfinity(ratio))
+                {
+                    err = String.Format("invalid ratio coordinate '{0}' for {1}", raw, axisName);
+                    return false;
+                }
+                if (ratio < 0.0 || ratio > 1.0)
+                {
+                    err = String.Format("click-xy ratio {0}={1} is outside 0.0..1.0; refused", axisName, raw);
+                    return false;
+                }
+                resolvedPx = (int)Math.Round(ratio * Math.Max(0, dimSize - 1));
+                return true;
+            }
+
+            int px;
+            if (!int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out px))
+            {
+                err = String.Format("{0} must be an integer pixel or 0.0..1.0 ratio (got '{1}')", axisName, raw);
+                return false;
+            }
+            if (px < 0 || px >= dimSize)
+            {
+                err = String.Format("click-xy {0}={1} is outside pinned window bounds (0..{2}); refused",
+                    axisName, px, dimSize - 1);
+                return false;
+            }
+            resolvedPx = px;
+            return true;
+        }
+
         private static int CmdClickXy(List<string> args)
         {
             if (args.Count < 2 || args.Count > 3)
             {
-                Console.Error.WriteLine("bkj-win: usage: bkj-win click-xy <rel_x> <rel_y> [--double|--right]");
-                return 1;
-            }
-
-            int relX;
-            int relY;
-            if (!int.TryParse(args[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out relX)
-                || !int.TryParse(args[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out relY))
-            {
-                Console.Error.WriteLine("bkj-win: rel_x and rel_y must be integers");
+                Console.Error.WriteLine("bkj-win: usage: bkj-win click-xy <rel_x|0.0..1.0> <rel_y|0.0..1.0> [--double|--right]");
                 return 1;
             }
 
@@ -1400,11 +1542,13 @@ namespace BkjWinApp
             }
 
             // Strict window-bounds guard BEFORE touching foreground or mouse.
-            if (relX < 0 || relX >= live.W || relY < 0 || relY >= live.H)
+            int relX;
+            int relY;
+            string coordErr;
+            if (!TryParseCoordToken(args[0], live.W, "rel_x", out relX, out coordErr)
+                || !TryParseCoordToken(args[1], live.H, "rel_y", out relY, out coordErr))
             {
-                Console.Error.WriteLine(String.Format(
-                    "bkj-win: click-xy ({0},{1}) is outside pinned window bounds (0..{2}, 0..{3}); refused",
-                    relX, relY, live.W - 1, live.H - 1));
+                Console.Error.WriteLine("bkj-win: " + coordErr);
                 return 1;
             }
 
@@ -1415,9 +1559,11 @@ namespace BkjWinApp
                 return 1;
             }
 
-            // Re-read window rect in case restore/focus moved it, and re-verify bounds.
+            // Re-read window rect in case restore/focus moved it, and re-resolve bounds.
             live = InspectWindow(hwnd);
-            if (live == null || relX < 0 || relX >= live.W || relY < 0 || relY >= live.H)
+            if (live == null
+                || !TryParseCoordToken(args[0], live.W, "rel_x", out relX, out coordErr)
+                || !TryParseCoordToken(args[1], live.H, "rel_y", out relY, out coordErr))
             {
                 Console.Error.WriteLine("bkj-win: window bounds changed and target coordinate is now out of range");
                 return 1;
@@ -1833,6 +1979,19 @@ namespace BkjWinApp
             return true;
         }
 
+        private static INPUT MakeKeyInput(ushort vk, bool keyUp, bool extended)
+        {
+            INPUT inp = new INPUT();
+            inp.type = INPUT_KEYBOARD;
+            inp.u.ki.wVk = vk;
+            inp.u.ki.wScan = (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC);
+            uint flags = 0;
+            if (extended) flags |= KEYEVENTF_EXTENDEDKEY;
+            if (keyUp) flags |= KEYEVENTF_KEYUP;
+            inp.u.ki.dwFlags = flags;
+            return inp;
+        }
+
         private static bool SendKeySpec(IntPtr expectedHwnd, KeySpec spec, out string err)
         {
             err = null;
@@ -1842,43 +2001,44 @@ namespace BkjWinApp
                 return false;
             }
 
-            List<INPUT> seq = new List<INPUT>();
+            // Populate hardware scancode (`wScan`) via MapVirtualKey and hold ~35ms between
+            // key-down and key-up so both standard apps and Unity/DirectInput game loops catch it.
+            List<INPUT> downSeq = new List<INPUT>();
             for (int i = 0; i < spec.Modifiers.Count; i++)
             {
-                INPUT md = new INPUT();
-                md.type = INPUT_KEYBOARD;
-                md.u.ki.wVk = spec.Modifiers[i];
-                seq.Add(md);
+                downSeq.Add(MakeKeyInput(spec.Modifiers[i], false, false));
             }
+            downSeq.Add(MakeKeyInput(spec.Vk, false, spec.Extended));
 
-            INPUT kd = new INPUT();
-            kd.type = INPUT_KEYBOARD;
-            kd.u.ki.wVk = spec.Vk;
-            kd.u.ki.dwFlags = spec.Extended ? KEYEVENTF_EXTENDEDKEY : 0;
-            seq.Add(kd);
-
-            INPUT ku = new INPUT();
-            ku.type = INPUT_KEYBOARD;
-            ku.u.ki.wVk = spec.Vk;
-            ku.u.ki.dwFlags = KEYEVENTF_KEYUP | (spec.Extended ? KEYEVENTF_EXTENDEDKEY : 0);
-            seq.Add(ku);
-
+            List<INPUT> upSeq = new List<INPUT>();
+            upSeq.Add(MakeKeyInput(spec.Vk, true, spec.Extended));
             for (int i = spec.Modifiers.Count - 1; i >= 0; i--)
             {
-                INPUT mu = new INPUT();
-                mu.type = INPUT_KEYBOARD;
-                mu.u.ki.wVk = spec.Modifiers[i];
-                mu.u.ki.dwFlags = KEYEVENTF_KEYUP;
-                seq.Add(mu);
+                upSeq.Add(MakeKeyInput(spec.Modifiers[i], true, false));
             }
 
-            INPUT[] arr = seq.ToArray();
             int cbSize = Marshal.SizeOf(typeof(INPUT));
-            uint sent = SendInput((uint)arr.Length, arr, cbSize);
-            if (sent != (uint)arr.Length)
+            INPUT[] downArr = downSeq.ToArray();
+            uint sentDown = SendInput((uint)downArr.Length, downArr, cbSize);
+            if (sentDown != (uint)downArr.Length)
             {
-                err = String.Format("SendInput keys failed (sent={0}/{1}, win32err={2})",
-                    sent, arr.Length, Marshal.GetLastWin32Error());
+                // Best-effort release if partially sent.
+                INPUT[] cleanupArr = upSeq.ToArray();
+                SendInput((uint)cleanupArr.Length, cleanupArr, cbSize);
+                err = String.Format("SendInput key-down failed (sent={0}/{1}, win32err={2})",
+                    sentDown, downArr.Length, Marshal.GetLastWin32Error());
+                return false;
+            }
+
+            Thread.Sleep(KEY_FRAME_HOLD_MS);
+
+            // Always release keys even if foreground changed (e.g. Alt+F4 or modal dialog) so modifiers never stick.
+            INPUT[] upArr = upSeq.ToArray();
+            uint sentUp = SendInput((uint)upArr.Length, upArr, cbSize);
+            if (sentUp != (uint)upArr.Length)
+            {
+                err = String.Format("SendInput key-up failed (sent={0}/{1}, win32err={2})",
+                    sentUp, upArr.Length, Marshal.GetLastWin32Error());
                 return false;
             }
             return true;
@@ -1992,6 +2152,91 @@ namespace BkjWinApp
             return true;
         }
 
+        private static Bitmap ResizeBitmapFit(Bitmap src, int maxLongEdge)
+        {
+            int w = src.Width;
+            int h = src.Height;
+            int longest = Math.Max(w, h);
+            if (longest <= maxLongEdge)
+            {
+                return null;
+            }
+            double scale = (double)maxLongEdge / (double)longest;
+            int newW = Math.Max(1, (int)Math.Round(w * scale));
+            int newH = Math.Max(1, (int)Math.Round(h * scale));
+
+            Bitmap dst = new Bitmap(newW, newH, PixelFormat.Format24bppRgb);
+            using (Graphics g = Graphics.FromImage(dst))
+            {
+                g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                g.DrawImage(src, 0, 0, newW, newH);
+            }
+            return dst;
+        }
+
+        private static byte[] EncodePngBytes(Bitmap bmp)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                bmp.Save(ms, ImageFormat.Png);
+                return ms.ToArray();
+            }
+        }
+
+        private static void SaveBoundedPng(Bitmap src, string outPath)
+        {
+            string parent = Path.GetDirectoryName(outPath);
+            if (!String.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            // Cap long edge to <=1600px and PNG size to <=4MB so baekji's 5MB `read` limit is never exceeded.
+            int[] edgeBudgets = new int[] { MAX_SHOT_LONG_EDGE, 1280, 1024, 800 };
+            byte[] pngBytes = null;
+
+            if (Math.Max(src.Width, src.Height) <= MAX_SHOT_LONG_EDGE)
+            {
+                pngBytes = EncodePngBytes(src);
+                if (pngBytes.Length <= MAX_SHOT_BYTES)
+                {
+                    File.WriteAllBytes(outPath, pngBytes);
+                    return;
+                }
+            }
+
+            for (int i = 0; i < edgeBudgets.Length; i++)
+            {
+                int edge = edgeBudgets[i];
+                Bitmap resized = ResizeBitmapFit(src, edge);
+                if (resized == null)
+                {
+                    continue;
+                }
+                using (resized)
+                {
+                    pngBytes = EncodePngBytes(resized);
+                    if (pngBytes.Length <= MAX_SHOT_BYTES || i == edgeBudgets.Length - 1)
+                    {
+                        File.WriteAllBytes(outPath, pngBytes);
+                        return;
+                    }
+                }
+            }
+
+            if (pngBytes != null)
+            {
+                File.WriteAllBytes(outPath, pngBytes);
+            }
+            else
+            {
+                src.Save(outPath, ImageFormat.Png);
+            }
+        }
+
         private static int CmdShot(List<string> args)
         {
             string outPath = null;
@@ -2055,12 +2300,7 @@ namespace BkjWinApp
                     }
                 }
 
-                string parent = Path.GetDirectoryName(outPath);
-                if (!String.IsNullOrEmpty(parent))
-                {
-                    Directory.CreateDirectory(parent);
-                }
-                bmp.Save(outPath, ImageFormat.Png);
+                SaveBoundedPng(bmp, outPath);
             }
 
             return 0;
