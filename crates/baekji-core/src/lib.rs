@@ -16,11 +16,11 @@ pub use approval::{
 pub use async_bash::{AsyncBashManager, CompletedBgJob, RunOrDetachOutcome};
 pub use checkpoint::{CheckpointStack, TurnCheckpoint};
 pub use compaction::{
-    CompactionPlan, compact_history, estimate_messages_tokens, plan_compaction,
-    strip_images_for_text_only,
+    CompactionPlan, cap_wire_tool_images, compact_history, estimate_messages_tokens,
+    plan_compaction, strip_images_for_text_only,
 };
 pub use hooks::HookRunner;
-pub use prompt::build_system_prompt;
+pub use prompt::{build_system_prompt, build_system_prompt_with_skills};
 pub use question::{
     UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionRequest,
     ask_user_tool_definition,

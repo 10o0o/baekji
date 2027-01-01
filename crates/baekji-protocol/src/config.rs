@@ -187,6 +187,8 @@ pub struct ContextConfig {
     pub inject_cold_repo_map: bool,
     #[serde(default = "default_true")]
     pub inject_project_instructions: bool,
+    #[serde(default = "default_true")]
+    pub inject_skill_index: bool,
     #[serde(default = "default_repo_map_max_entries")]
     pub repo_map_max_entries: usize,
     #[serde(default = "default_true")]
@@ -206,6 +208,7 @@ impl Default for ContextConfig {
         Self {
             inject_cold_repo_map: true,
             inject_project_instructions: true,
+            inject_skill_index: true,
             repo_map_max_entries: default_repo_map_max_entries(),
             enable_duplicate_read_guard: true,
             enable_hashline_read: false,
@@ -686,11 +689,17 @@ mod tests {
         assert_eq!(h.schema_version, 1);
         assert_eq!(h.async_bash.detach_floor_ms, 15_000);
         assert_eq!(h.context.auto_compact_cap_tokens, 240_000);
+        assert!(h.context.inject_skill_index);
         // Backwards compatibility: older YAML omitting `auto_compact_cap_tokens` defaults to 240_000;
-        // explicit `0` disables the cap.
+        // explicit `0` disables the cap, and `inject_skill_index` defaults to true.
         let legacy: HarnessConfig =
             serde_yaml::from_str("schema_version: 1\ncontext:\n  reserve_tokens: 16384\n").unwrap();
         assert_eq!(legacy.context.auto_compact_cap_tokens, 240_000);
+        assert!(legacy.context.inject_skill_index);
+        let disabled_skills: HarnessConfig =
+            serde_yaml::from_str("schema_version: 1\ncontext:\n  inject_skill_index: false\n")
+                .unwrap();
+        assert!(!disabled_skills.context.inject_skill_index);
         let unlimited: HarnessConfig =
             serde_yaml::from_str("schema_version: 1\ncontext:\n  auto_compact_cap_tokens: 0\n")
                 .unwrap();

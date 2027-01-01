@@ -1,9 +1,11 @@
 use crate::approval::{ApprovalGate, ApprovalRequest, PermissionRules};
 use crate::async_bash::{AsyncBashManager, CompletedBgJob};
 use crate::checkpoint::CheckpointStack;
-use crate::compaction::{estimate_messages_tokens, plan_compaction, strip_images_for_text_only};
+use crate::compaction::{
+    cap_wire_tool_images, estimate_messages_tokens, plan_compaction, strip_images_for_text_only,
+};
 use crate::hooks::HookRunner;
-use crate::prompt::build_system_prompt;
+use crate::prompt::build_system_prompt_with_skills;
 use crate::question::{UserQuestionRequest, ask_user_tool_definition};
 use crate::skills::SkillIndex;
 use anyhow::{Context, Result};
@@ -190,14 +192,20 @@ impl AgentKernel {
         session: SessionTree,
     ) -> Result<Self> {
         let mut repo_map_cache = RepoMapCache::default();
-        let system_prompt = build_system_prompt(&cwd, &active_model, &cfg, &mut repo_map_cache);
+        let skills = SkillIndex::discover(&cwd);
+        let system_prompt = build_system_prompt_with_skills(
+            &cwd,
+            &active_model,
+            &cfg,
+            &mut repo_map_cache,
+            Some(&skills),
+        );
         let async_floor = if cfg.async_bash.enabled {
             Some(cfg.async_bash.detach_floor_ms)
         } else {
             None
         };
         let tools = unified_tool_definitions(cfg.bash_timeout_sec, async_floor);
-        let skills = SkillIndex::discover(&cwd);
         let async_bash = AsyncBashManager::new(cfg.async_bash.detach_floor_ms);
         let approval_gate = ApprovalGate::new(cfg.sandbox.approval_mode).with_workspace_rules(&cwd);
         let hook_runner = HookRunner::new(cfg.hooks.clone());
@@ -414,12 +422,21 @@ impl AgentKernel {
         self.supports_vision
     }
 
+    fn project_wire_messages(&self, raw_messages: &[Message]) -> Vec<Message> {
+        if self.supports_vision {
+            cap_wire_tool_images(raw_messages)
+        } else {
+            strip_images_for_text_only(raw_messages)
+        }
+    }
+
     fn estimate_active_context_tokens(&self, active_msgs: &[Message]) -> usize {
         if self.last_api_context_tokens > 0 && active_msgs.len() >= self.last_api_msg_count {
             let delta = estimate_messages_tokens(&active_msgs[self.last_api_msg_count..]);
             (self.last_api_context_tokens as usize).saturating_add(delta)
         } else {
-            estimate_messages_tokens(active_msgs)
+            let projected = self.project_wire_messages(active_msgs);
+            estimate_messages_tokens(&projected)
         }
     }
 
@@ -506,11 +523,12 @@ impl AgentKernel {
                                     &self.active_model.provider,
                                     &self.active_model.model_id,
                                 );
-                                self.system_prompt = build_system_prompt(
+                                self.system_prompt = build_system_prompt_with_skills(
                                     &self.cwd,
                                     &self.active_model,
                                     &self.cfg,
                                     &mut self.repo_map_cache,
+                                    Some(&self.skills),
                                 );
                                 restored_model = Some(target);
                             }
@@ -563,11 +581,12 @@ impl AgentKernel {
         self.approval_gate.clear_session_approvals();
         self.repo_map_cache = RepoMapCache::default();
         self.skills = SkillIndex::discover(&self.cwd);
-        self.system_prompt = build_system_prompt(
+        self.system_prompt = build_system_prompt_with_skills(
             &self.cwd,
             &self.active_model,
             &self.cfg,
             &mut self.repo_map_cache,
+            Some(&self.skills),
         );
         Ok(self.session.session_id())
     }
@@ -581,11 +600,12 @@ impl AgentKernel {
         self.provider_configured = true;
         self.supports_vision =
             infer_model_supports_vision(&self.active_model.provider, &self.active_model.model_id);
-        self.system_prompt = build_system_prompt(
+        self.system_prompt = build_system_prompt_with_skills(
             &self.cwd,
             &self.active_model,
             &self.cfg,
             &mut self.repo_map_cache,
+            Some(&self.skills),
         );
         let _ = self
             .session
@@ -759,11 +779,7 @@ impl AgentKernel {
 
             let raw_messages = self.session.active_messages();
             let sent_msg_count = raw_messages.len();
-            let req_messages = if self.supports_vision {
-                raw_messages
-            } else {
-                strip_images_for_text_only(&raw_messages)
-            };
+            let req_messages = self.project_wire_messages(&raw_messages);
             let req = TurnRequest {
                 session_id: self.session.session_id(),
                 model_id: self.active_model.model_id.clone(),
