@@ -6,11 +6,55 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    name: Verify Tag & Manifest Versions
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tag matches workspace Cargo.toml
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '${TAG}' is not a valid SemVer tag (expected vX.Y.Z)."
+            exit 1
+          fi
+
+          python3 - "${VERSION}" <<'PY'
+          import sys, tomllib
+
+          expected = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+
+          pkg_ver = data["workspace"]["package"]["version"]
+          if pkg_ver != expected:
+              sys.exit(f"workspace.package.version is '{pkg_ver}', expected '{expected}'")
+
+          deps = data["workspace"]["dependencies"]
+          for name in ("baekji-protocol", "baekji-providers", "baekji-tools", "baekji-core"):
+              dep_ver = deps[name]["version"]
+              if dep_ver != expected:
+                  sys.exit(f"workspace.dependencies.{name}.version is '{dep_ver}', expected '{expected}'")
+
+          print(f"Verified Cargo.toml workspace and internal crate versions == {expected}")
+          PY
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
   build:
     name: Build ${{ matrix.target }}
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -52,7 +96,258 @@ jobs:
           mkdir -p dist
           tar -czf "dist/${{ matrix.asset }}" -C "target/${{ matrix.target }}/release" baekji
           shasum -a 256 "dist/${{ matrix.asset }}" > "dist/${{ matrix.asset }}.sha256"
-      - name: Upload release artifacts
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Verify expected archive and checksum files
+        run: |
+          set -euo pipefail
+          for asset in \
+            baekji-linux-x86_64.tar.gz \
+            baekji-linux-x86_64-musl.tar.gz \
+            baekji-linux-aarch64-musl.tar.gz \
+            baekji-macos-arm64.tar.gz \
+            baekji-macos-x86_64.tar.gz; do
+            test -s "dist/${asset}"
+            test -s "dist/${asset}.sha256"
+          done
+          ls -lh dist/
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          python3 - "${VERSION}" <<'PY'
+          import os, re, sys
+
+          version = sys.argv[1]
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              content = f.read()
+
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(content)
+          body = match.group(1).strip() if match else ""
+
+          has_notes = "false"
+          if body:
+              with open("release-notes.md", "w", encoding="utf-8") as out:
+                  out.write(body + "\n")
+              has_notes = "true"
+              print(f"Extracted CHANGELOG.md notes for {version} ({len(body)} bytes)")
+          else:
+              print(f"No CHANGELOG.md section found for {version}; falling back to generated notes")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"has_notes={has_notes}\n")
+          PY
+      - name: Publish GitHub Release (with CHANGELOG notes)
+        if: steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v3
         with:
+          body_path: release-notes.md
           files: dist/*
+      - name: Publish GitHub Release (auto-generated notes fallback)
+        if: steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: dist/*
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [verify, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Authenticate with crates.io (Trusted Publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish workspace crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          CRATES=(
+            baekji-protocol
+            baekji-providers
+            baekji-tools
+            baekji-core
+            baekji
+          )
+
+          wait_for_index() {
+            local crate="$1"
+            local ver="$2"
+            local index_url="https://index.crates.io/${crate:0:2}/${crate:2:2}/${crate}"
+            for attempt in $(seq 1 18); do
+              if curl -fsSL -A "baekji-release-ci" "${index_url}" 2>/dev/null | grep -Fq "\"vers\":\"${ver}\""; then
+                echo "Confirmed ${crate} ${ver} in crates.io sparse index"
+                return 0
+              fi
+              echo "Waiting for ${crate} ${ver} in sparse index (${attempt}/18)..."
+              sleep 5
+            done
+            echo "Warning: timed out waiting for ${crate} ${ver} in sparse index; proceeding with retry guard"
+          }
+
+          for crate in "${CRATES[@]}"; do
+            if curl -fsS -A "baekji-release-ci" "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null 2>&1; then
+              echo "Skipping ${crate} ${VERSION} (already published on crates.io)"
+              continue
+            fi
+
+            published=0
+            for attempt in $(seq 1 5); do
+              echo "Publishing ${crate} ${VERSION} (attempt ${attempt}/5)..."
+              if cargo publish -p "${crate}" --locked; then
+                published=1
+                break
+              fi
+              if curl -fsS -A "baekji-release-ci" "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null 2>&1; then
+                echo "${crate} ${VERSION} is now visible on crates.io"
+                published=1
+                break
+              fi
+              echo "Publish attempt ${attempt} failed for ${crate}; retrying in 15s..."
+              sleep 15
+            done
+
+            if [ "${published}" -ne 1 ]; then
+              echo "::error::Failed to publish ${crate} ${VERSION} after 5 attempts"
+              exit 1
+            fi
+
+            if [ "${crate}" != "baekji" ]; then
+              wait_for_index "${crate}" "${VERSION}"
+            fi
+          done
+
+  update-homebrew:
+    name: Update Homebrew Tap
+    needs: [verify, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify HOMEBREW_TAP_TOKEN is configured
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set in repository settings."
+            exit 1
+          fi
+      - name: Download release checksums
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Checkout 10o0o/homebrew-tap
+        uses: actions/checkout@v7
+        with:
+          repository: 10o0o/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+      - name: Render Formula/baekji.rb
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          read_sha() {
+            local file="$1"
+            local sha
+            sha="$(awk '{print $1}' "${file}")"
+            if ! [[ "${sha}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid SHA-256 in ${file}: '${sha}'"
+              exit 1
+            fi
+            printf '%s' "${sha}"
+          }
+
+          SHA_MACOS_ARM64="$(read_sha dist/baekji-macos-arm64.tar.gz.sha256)"
+          SHA_MACOS_X86_64="$(read_sha dist/baekji-macos-x86_64.tar.gz.sha256)"
+          SHA_LINUX_ARM64="$(read_sha dist/baekji-linux-aarch64-musl.tar.gz.sha256)"
+          SHA_LINUX_X86_64="$(read_sha dist/baekji-linux-x86_64-musl.tar.gz.sha256)"
+
+          cat > homebrew-tap/Formula/baekji.rb <<EOF
+          class Baekji < Formula
+            desc "Blank-sheet, ultra-lean multi-provider Rust coding agent"
+            homepage "https://github.com/10o0o/baekji"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/10o0o/baekji/releases/download/${TAG}/baekji-macos-arm64.tar.gz"
+                sha256 "${SHA_MACOS_ARM64}"
+              else
+                url "https://github.com/10o0o/baekji/releases/download/${TAG}/baekji-macos-x86_64.tar.gz"
+                sha256 "${SHA_MACOS_X86_64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
+                url "https://github.com/10o0o/baekji/releases/download/${TAG}/baekji-linux-aarch64-musl.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
+                url "https://github.com/10o0o/baekji/releases/download/${TAG}/baekji-linux-x86_64-musl.tar.gz"
+                sha256 "${SHA_LINUX_X86_64}"
+              end
+            end
+
+            def install
+              bin.install "baekji"
+            end
+
+            test do
+              assert_match "baekji #{version}", shell_output("#{bin}/baekji --version")
+            end
+          end
+          EOF
+      - name: Commit and push updated formula
+        working-directory: homebrew-tap
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet Formula/baekji.rb; then
+            echo "Formula/baekji.rb is already up to date for ${TAG}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/baekji.rb
+          git commit -m "chore(baekji): bump to ${TAG}"
+          git push origin HEAD:main
