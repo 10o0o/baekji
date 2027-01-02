@@ -3,6 +3,12 @@
 All notable changes to `baekji` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2027-01-02
+
+### Changed
+- Automated full release synchronization in `.github/workflows/release.yml` (manifest/tag verification, atomic GitHub Release publishing with `CHANGELOG.md` release notes, crates.io workspace publishing via OIDC Trusted Publishing, and `10o0o/homebrew-tap` Formula updates) alongside `scripts/release.sh`.
+- Trimmed redundant zero-error / zero-HTTP-429 notes from benchmark tables and footnotes in `README.md` and `README.ko.md`.
+
 ## [0.1.0] - 2027-01-01
 
 ### Added
