@@ -91,14 +91,16 @@ Most coding agents keep adding layers: longer system prompts, dozens of overlapp
 
 `baekji` takes the opposite path: **simple is best.** It boots in milliseconds, keeps context light, speaks natively to the models you already use, and stays out of your way.
 
-- Four focused tools: `read` (duplicate-read guard, symbol outline, and multimodal PNG/JPEG/GIF/WEBP image reading with vision fallback), in-process `grep` (`ripgrep`), stateless `bash` (instant `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, pass-quiet test log slicing), and 4-pass fuzzy `apply_patch`.
-- Direct native wires: OpenAI Responses (WebSocket with SSE fallback and Codex Lark Grammar), OpenAI Chat Completions (`reasoning_content` preserved), and Anthropic Messages (prompt-cache breakpoints) with no wrapper runtime in between.
-- Practical terminal UI: AlternateScreen TUI with clean terminal restore on exit, smooth mouse-wheel scrolling with history scroll-lock, drag/double-click/triple-click auto-copy, streaming Markdown with live column-aligned tables, interactive 4-tab `/permissions` panel, TUI-only structured `ask_user` prompts, inline `[Image #N]` clipboard paste (`Alt+V` / `Ctrl+V`), OS-sandboxed `auto-edit` approvals, `/undo` and `/rewind`, branching `.jsonl` sessions, and opt-in zero-token shell hooks.
-- Intentionally omitted: no plugin runtime, no multi-thousand-token prompt overhead, no Node.js or Python dependency, and no reading credentials from third-party tools.
+- **Four focused tools:** `read` (duplicate-read guard, symbol outline, multimodal image reading with vision fallback), in-process `grep` (`ripgrep`), stateless `bash` (instant `stdin` EOF, `&` daemon preservation, 15s zero-poll async detach, pass-quiet test slicing), and 4-pass fuzzy `apply_patch`.
+- **Direct native wires:** Speaks OpenAI Responses (WebSocket with SSE fallback, Codex Lark Grammar), OpenAI Chat Completions (`reasoning_content` preserved), and Anthropic Messages (prompt-cache breakpoints) directly — no wrapper runtime in between.
+- **Terminal-first TUI:** Clean AlternateScreen restore, scroll-locked wheel & click/drag auto-copy, streaming Markdown tables, inline clipboard images (`Alt+V` / `Ctrl+V`), interactive `/permissions` and `ask_user` cards, OS-sandboxed `auto-edit`, `/undo` & `/rewind`, branching `.jsonl` sessions, and opt-in zero-token shell hooks.
+- **Intentionally omitted:** No plugin runtime, no multi-thousand-token system prompt, no Node.js or Python dependency, and no reading third-party credentials.
 
 ## Benchmarks
 
-External container benchmarks run through stock official Harbor 0.32.0 (`harbor run`) with official `task.toml` timeouts and resource limits; repository and behavioral micro suites run on the same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms with benchmark/GitHub hosts blocked and deterministic test oracles. Full run logs, excluded feature ablations, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) (1,954 cumulative trials) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
+- **Container suites:** Stock official Harbor 0.32.0 (`harbor run`) with official `task.toml` timeouts and resource limits.
+- **Repository & micro suites:** Same Linux `x86_64` host inside isolated `bwrap` and Docker cleanrooms, with benchmark/GitHub hosts blocked and deterministic test oracles.
+- **Full transparency:** All 1,954 cumulative trial logs, excluded feature ablations, and the official [Harbor adapter](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ### 1. Footprint and 1-Turn Prompt Overhead (4 Harnesses)
 
@@ -131,7 +133,14 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 | L1 Repeated Reliability (k=3) | 6 scenarios x 3 (36 runs) | **18/18 (100%)** | 13/18 (5 HTTP 429 aborts) | - | - | **-59.1%** | - |
 | L3 3-Turn Evolving Session | 3 turns (6 runs) | 3/3 (100%) | 3/3 (100%) | - | **-31.3%** | **-35.5%** | **-37.0%** |
 
-*\*Terminal-Bench 2.1 Verified Full-89 ran interleaved on 100% OpenCode Go with stock Harbor 0.32.0, official `task.toml` timeouts, and symmetric `max_tokens=65536`. Batch 1 (10 tasks) measured cold container setup (`dsh` npm install 1,890.3s vs `baekji` static binary upload 2.3s); Batches 2–9 (79 tasks) mounted a read-only frozen Node 24 + `dsh` bundle via stock Harbor `--mounts` (0% container PATH pollution, setup 20.4s vs 20.1s). Pure `agent_execution` time excludes setup. On SWE-bench-Live Core-12 (retained as an unverified automated post-cutoff check), 4 tasks fell back from Vercel to OpenCode Go after a transient transport error.*
+<details>
+<summary>Methodology notes (DeepSeek / Harbor TB-2.1 & SWE-bench-Live)</summary>
+
+- **TB-2.1 Full-89 protocol:** Interleaved on 100% OpenCode Go with stock Harbor 0.32.0, official `task.toml` timeouts, and symmetric `max_tokens=65536`.
+- **Container setup accounting:** Batch 1 (10 tasks) measured cold setup (`dsh` npm install `1,890.3s` vs `baekji` static binary upload `2.3s`); Batches 2–9 (79 tasks) mounted a read-only frozen Node 24 + `dsh` bundle via stock Harbor `--mounts` (0% PATH pollution, setup `20.4s` vs `20.1s`). Pure `agent_execution` time excludes setup.
+- **SWE-bench-Live Core-12:** Retained as an unverified automated post-cutoff check; 4 tasks fell back from Vercel to OpenCode Go after a transient transport error.
+
+</details>
 
 #### GPT-6.2 Sol and GPT-6.3 Astra: baekji vs. Stock Codex CLI 0.180.0
 
@@ -148,26 +157,49 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 | GPT-6.3 Astra Hard-4 Rescue and Neutral xarray (medium, high) | 4 + 1 (18) | Medium 0/4; neutral 18/18 | Medium 0/4; neutral 18/18 | **-37.9% to -40.0%** | **-27.9% to -38.9%** | Symmetric runs only; steps -19.3% to -32.7% |
 | GPT-6.3 Astra Extreme Long-Horizon (max, 25m) | 1 (2) | 0/1 (2/4) | 0/1 (2/4) | **-54.8%** | **-49.8%** | 32k–35k reasoning tok, $5.09 vs $10.13, 82.4k vs 182.4k peak, 65 vs 132 steps (-50.8%) |
 
-*\*Terminal-Bench 2.1 Verified Hard-30 ran serially (`-n 1`) task-by-task on stock Harbor 0.32.0 (`baekji` 0.0.6 `musl` vs Harbor built-in `codex` 0.180.0 `musl` with read-only static binary and CA bundle mounts). Four tasks triggered symmetric 2:2 turn-1 upstream safety refusals (Codex refused `dna-assembly`, `protein-assembly`; `baekji` refused `feal-differential-cryptanalysis`, `feal-linear-cryptanalysis`), so both unfiltered 30/30 and executed 26/30 totals are shown. On L3, `codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total. GPT-6.3 Astra rows include strictly symmetric wire-effort runs only.*
+<details>
+<summary>Methodology notes (Codex CLI / Harbor TB-2.1 Hard-30 & L3)</summary>
+
+- **TB-2.1 Hard-30 protocol:** Serial (`-n 1`) task-by-task on stock Harbor 0.32.0 (`baekji` 0.0.6 `musl` vs Harbor built-in `codex` 0.180.0 `musl` with read-only static binary and CA bundle mounts).
+- **Turn-1 upstream safety refusals (2:2):** Codex refused `dna-assembly` and `protein-assembly`; `baekji` refused `feal-differential-cryptanalysis` and `feal-linear-cryptanalysis`. Both unfiltered (`30/30`) and executed (`26/30`) totals are shown.
+- **L3 accounting:** `codex exec resume` reports cumulative thread usage in `turn.completed`; comparisons use the exact final session total.
+- **GPT-6.3 Astra:** Strictly symmetric wire-effort runs only.
+
+</details>
 
 #### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): Early Prefix Checkpoint (10/63 Pairs, In Progress)
 
-Because GPT-6.3 Astra high consumes heavy reasoning tokens per task pair, we publish an unedited 10-pair early checkpoint within a single personal subscription's weekly quota budget (alphabetical prefix tasks 1–9 plus the non-root preflight canary `risk-scorer-replay`, 20 stock Harbor 0.32.0 serial runs). Remaining tasks will resume from task 10 (`data-anonymization`) via `state.json` once quota resets.
+Unedited 10-pair early checkpoint run within a single personal subscription's weekly quota budget (alphabetical prefix tasks 1–9 + non-root canary `risk-scorer-replay`, 20 stock Harbor 0.32.0 serial runs). Remaining tasks will resume from task 10 (`data-anonymization`) via `state.json` after quota reset.
 
 | Scope | Tasks (Runs) | baekji 0.0.7 (`musl`) | Codex CLI 0.180.0 (`musl`) | Steps Delta | Peak Context Delta | Cost Delta | Notes |
 | :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |
 | Unfiltered Early Prefix Checkpoint (10/63) | 10 (20) | 6/10 (60.0%) | 7/10 (70.0%) | **-36.8%** | **-33.7%** | **-40.0%** | McNemar p = 1.000; $14.46 vs $24.07; 296 vs 468 st |
 | Excl. Upstream Sequence-Label Bug (`atrx-vep-crispr`) | 9 (18) | **6/9 (66.7%)** | 6/9 (66.7%) | **-38.0%** | **-33.2%** | **-40.6%** | Exact 9/9 parity; shared PASS 6/6 cost **-44.3%** ($10.76 vs $19.32)* |
 
-*\*Upstream bug: [harbor-framework/terminal-bench#1646](https://github.com/harbor-framework/terminal-bench/issues/1646) and [PR #2852](https://github.com/harbor-framework/terminal-bench/pull/2852). Both arms passed `ctr-optimization` (48h real-time simulator, $2.88 vs $4.73), `cumulative-layout-shift` (`skills_dir`, $4.22 vs $9.22, -54.2%), and non-root `USER nobody` `risk-scorer-replay` ($1.07 vs $1.43). Full ledger: [agent-harness-lab Report 35](https://github.com/10o0o/agent-harness-lab/blob/main/docs/research/35-exp39-harbor-tb41-astra-high-canary10-2027.md).*
+<details>
+<summary>Notes & upstream bug reference (TB-4.1 Canary-10)</summary>
+
+- **Upstream bug (`atrx-vep-crispr`):** [harbor-framework/terminal-bench#1646](https://github.com/harbor-framework/terminal-bench/issues/1646) and [PR #2852](https://github.com/harbor-framework/terminal-bench/pull/2852).
+- **Notable shared passes:** `ctr-optimization` (48h real-time simulator, `$2.88` vs `$4.73`), `cumulative-layout-shift` (`skills_dir`, `$4.22` vs `$9.22`, `-54.2%`), and non-root `USER nobody` `risk-scorer-replay` (`$1.07` vs `$1.43`).
+- **Full ledger:** [agent-harness-lab Report 35](https://github.com/10o0o/agent-harness-lab/blob/main/docs/research/35-exp39-harbor-tb41-astra-high-canary10-2027.md).
+
+</details>
 
 ### Trade-Offs and Limitations
 
-Across the 114 human-verified public DeepSeek tasks (Terminal-Bench 2.1 Verified Full-89 plus Senior SWE-bench Full-25, 228 runs, 100% provider-matched), `baekji` matches DeepSeek's 824-package first-party harness within statistical variance (83/114 vs 79/114, McNemar p = 0.481) while reducing execution time by 8.2% (-16.8% on Harbor TB-2.1 Full-89), average peak context by 24.0% (-31.3% on TB-2.1 Full-89), and total cost by 37.0% ($3.57 vs $5.67). On Terminal-Bench 2.1 Verified Hard-30 (GPT-6.2 Sol medium, 60 serial stock Harbor runs), `baekji` similarly reached 26/30 vs 25/30 unfiltered (24/26 vs 23/26 excluding 2:2 turn-1 safety refusals, McNemar p = 1.000) while cutting peak context by 39.1%–40.6% and API-equivalent cost by 7.0%–11.5% (-20.8% on the 23 shared passes).
+**Headline takeaways**
 
-Trade-offs remain transparent. First, pass-rate differences of 1 to 4 tasks at n = 26–126 are within sampling noise (p = 0.36–1.00), so the reproducible advantage is efficiency and footprint rather than claimed accuracy superiority. Second, on Senior SWE-bench Full-25, allowing up to `--max-steps 200` lifted passes from 8/25 to 11/25 at +11.3% execution time (15,305.7s vs 13,745.8s). Third, on Terminal-Bench 2.1 Full-89, both arms still hit official `task.toml` timeouts on 4 long-horizon tasks (`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`), and `dsh` won 6 exclusive tasks including `gcode-to-text` (single-shot failure even with `baekji` 0.0.6 multimodal `read`) while `baekji` won 8 exclusive tasks (`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`). Fourth, across GPT-6.2 Sol suites (TB-2.1 Hard-30, 3-turn L3, and extreme 3-task runs), Codex CLI finished 17%–27% faster on wall-clock (`baekji` +30.9% on Hard-30 unfiltered, +26.2% on executed 26/30) via native `unified_exec` and `code-mode` multi-command chaining, while `baekji` cut peak context by 36%–52% and cost by 7%–33%.
+- **vs. DeepSeek `dsh` (114 verified tasks, 228 runs):** Statistical parity (`83/114` vs `79/114`, McNemar `p = 0.481`) with **-8.2%** execution time (`-16.8%` on TB-2.1 Full-89), **-24.0%** average peak context (`-31.3%` on TB-2.1), and **-37.0%** total cost (`$3.57` vs `$5.67`).
+- **vs. Codex CLI on TB-2.1 Hard-30 (GPT-6.2 Sol medium, 60 runs):** Statistical parity (`26/30` vs `25/30` unfiltered; `24/26` vs `23/26` excluding 2:2 turn-1 refusals, `p = 1.000`) with **-39.1% to -40.6%** peak context and **-7.0% to -11.5%** cost (**-20.8%** across 23 shared passes).
 
-These results align with UC Berkeley's [HarnessTax paper](https://arxiv.org/abs/2612.05657): heavy prompt layers, tool bloat, and multi-agent coordination often add 2–5x fixed overhead without reliably lifting solve rates. Full run logs, excluded feature ablations (background auto-verify, sub-15s async detach, automatic `/plan`, local code-execution mode, automatic 3-tier model escalation), and official Harbor reproduction scripts are published in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
+**Known limitations**
+
+- **Efficiency over claimed accuracy:** Pass differences of 1–4 tasks at `n = 26–126` fall within sampling noise (`p = 0.36–1.00`). The reproducible advantage is lower footprint, context usage, and cost — not accuracy superiority.
+- **Step budget vs. runtime (`Senior SWE-bench Full-25`):** Raising `--max-steps 200` lifted passes from `8/25` to `11/25`, at `+11.3%` execution time (`15,305.7s` vs `13,745.8s`).
+- **Timeouts & task split (`TB-2.1 Full-89`):** Both arms hit official `task.toml` timeouts on 4 long-horizon tasks (`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`). Exclusive wins split 8 for `baekji` (`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`) vs 6 for `dsh` (including `gcode-to-text`, which failed single-shot even with `baekji` 0.0.6 multimodal `read`).
+- **Wall-clock speed vs. Codex CLI (`GPT-6.2 Sol`):** Across TB-2.1 Hard-30, 3-turn L3, and extreme 3-task runs, Codex CLI finished **17%–27% faster** (`baekji` `+30.9%` on Hard-30 unfiltered, `+26.2%` on executed `26/30`) via native `unified_exec` and `code-mode` multi-command chaining, while `baekji` cut peak context by **36%–52%** and cost by **7%–33%**.
+
+> These findings align with UC Berkeley's [HarnessTax paper](https://arxiv.org/abs/2612.05657): heavy prompt layers, tool bloat, and multi-agent coordination often add 2–5x fixed overhead without reliably lifting solve rates. Full logs, Harbor scripts, and excluded feature ablations (background auto-verify, sub-15s async detach, automatic `/plan`, local code-execution mode, automatic 3-tier model escalation) live in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
 
 ## Connecting Providers
 
@@ -200,7 +232,9 @@ providers:
     models_dev_id: "zai"            # optional: auto-populate models & context windows
 ```
 
-Once declared, run `/connect zai-coding` (or export `ZAI_API_KEY`), switch via `/model`, and inspect status with `baekji doctor`. Secrets are never stored in YAML (`api_key_env` and `extra_headers` reject raw keys and secret headers). Built-in API-key providers (everything except reserved `openai-codex`) can also be overridden the same way. See [`examples/harness.yaml`](https://github.com/10o0o/baekji/blob/main/examples/harness.yaml) for Z.ai, Kimi, MiniMax, DeepSeek, and gateway templates.
+- **Connect & discover:** Run `/connect zai-coding` (or export `ZAI_API_KEY`). Declared providers appear automatically in `/model`, tab completion, and `baekji doctor`.
+- **Secret safety:** Secrets are never stored in YAML — raw keys in `api_key_env` and secret values in `extra_headers` are rejected at load time.
+- **Overrides & templates:** Any built-in API-key provider (all except reserved `openai-codex`) can be overridden the same way. See [`examples/harness.yaml`](https://github.com/10o0o/baekji/blob/main/examples/harness.yaml) for Z.ai, Kimi, MiniMax, DeepSeek, and gateway templates.
 
 ## Everyday Commands and Shortcuts
 
