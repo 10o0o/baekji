@@ -156,9 +156,9 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 
 *\*L3 and GPT-6.3 Astra: `codex exec resume` reports cumulative thread usage in `turn.completed`, so comparisons use the exact final session total. GPT-6.3 Astra rows include strictly symmetric wire-effort runs only.*
 
-#### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): Early Prefix Checkpoint (10/63 Pairs, In Progress)
+#### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): Early Prefix Checkpoint (10/63 Pairs)
 
-Unedited 10-pair early checkpoint run within a single personal subscription's weekly quota budget (alphabetical prefix tasks 1–9 plus non-root preflight task `risk-scorer-replay`, 20 stock Harbor 0.32.0 serial runs). Remaining tasks will resume from task 10 (`data-anonymization`) via `state.json` after quota reset.
+Due to a personal subscription's weekly quota limit, this unedited checkpoint covers the first 10 pairs (alphabetical tasks 1–9 plus the non-root `risk-scorer-replay` task, 20 serial Harbor 0.32.0 runs).
 
 | Scope | Tasks (Runs) | baekji (`musl`) | Codex CLI 0.180.0 (`musl`) | Steps Delta | Peak Context Delta | Cost Delta | Notes |
 | :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |

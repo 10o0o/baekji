@@ -105,11 +105,11 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 - 리포지토리와 기본 동작 스위트: 같은 Linux `x86_64` 호스트의 격리 `bwrap`과 Docker 환경에서 외부 벤치마크와 GitHub 접근을 막고 자동 테스트로 채점했습니다.
 - 원본 공개: 누적 1,954회 실행 로그(과제별 측정 당시 `baekji` 버전 포함), 제외한 기능 실험 기록, 공식 [Harbor 어댑터](https://github.com/10o0o/agent-harness-lab/blob/main/bench/harbor_baekji_agent.py) 전체는 [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)에 공개했습니다.
 
-### 1. 기초 체급과 1턴 기본 프롬프트 토큰 (4종 하네스 비교)
+### 1. 실행 리소스와 1턴 기본 프롬프트 토큰 (4종 하네스 비교)
 
 같은 조건에서 `--version` 15회 중앙값, `/usr/bin/time -f "%M"` 콜드 실행 최대 메모리(RSS), 빈 Git 저장소에 `"Reply with ONLY OK. Do not run any tools."`를 보낸 1턴 실제 입력 토큰을 측정했습니다.
 
-![4종 하네스 기초 체급과 1턴 프롬프트 고정 비용 비교](docs/assets/footprint-prompt-tax.svg)
+![4종 하네스 실행 리소스와 1턴 프롬프트 고정 비용 비교](docs/assets/footprint-prompt-tax.svg)
 
 | 하네스 | 런타임 스택 | 콜드 스타트 (중앙값 / p95) | 최대 메모리 (RSS) | 설치 용량 (바이너리) | 외부 런타임 / npm | 1턴 기본 프롬프트 (DeepSeek / GPT-6.2) |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: |
@@ -159,9 +159,9 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 *\*L3와 GPT-6.3 Astra: `codex exec resume`은 `turn.completed`에 세션 전체 누적 토큰을 출력하므로 최종 3턴 누계 기준으로 비교했습니다. GPT-6.3 Astra 행은 동일한 API와 추론 강도 조건에서 비교한 결과만 포함합니다.*
 
-#### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): 초반 10쌍 체크포인트 (10/63쌍, 진행 중)
+#### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): 초반 10쌍 체크포인트 (10/63쌍)
 
-단일 개인 구독의 주간 한도 안에서 먼저 마친 앞 10쌍(알파벳순 1–9번 문항과 비루트 검증 문항 `risk-scorer-replay`, 순정 Harbor 0.32.0 직렬 20런)의 무편집 중간 결과입니다. 나머지 문항은 한도 회복 후 `state.json`(10번 `data-anonymization`)부터 이어서 진행합니다.
+개인 구독제의 주간 사용 한도 때문에 앞 10쌍(알파벳순 1–9번 문항과 비루트 검증 문항 `risk-scorer-replay`, 순정 Harbor 0.32.0 직렬 20런)까지만 측정한 무편집 결과입니다.
 
 | 범위 | 과제 (런) | baekji (`musl`) | Codex CLI 0.180.0 (`musl`) | 스텝 차이 | 피크 컨텍스트 차이 | 비용 차이 | 비고 |
 | :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |
@@ -179,7 +179,7 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 #### 아쉬운 점과 한계
 
-- 표본 오차 범위: 26–126과제 규모에서 1–4문항 차이는 표본 오차 범위 안(p = 0.36–1.00)입니다. 재현 가능한 이점은 정답률보다 체급, 컨텍스트, 비용 효율에 있습니다.
+- 표본 오차 범위: 26–126과제 규모에서 1–4문항 차이는 표본 오차 범위 안(p = 0.36–1.00)입니다. 재현 가능한 이점은 정답률보다 실행 리소스, 컨텍스트, 비용 효율에 있습니다.
 - 탐색 스텝과 실행 시간의 교환 (Senior SWE-bench Full-25): `--max-steps 200`으로 탐색 여유를 늘려 통과 수는 8/25에서 11/25로 올랐습니다. 대신 실행 시간은 11.3%(15,305.7초 vs 13,745.8초) 길어졌습니다.
 - 장기 과제 타임아웃과 단독 통과 분기 (TB-2.1 Full-89): 장기 실행 4문항(`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`)은 두 하네스 모두 공식 `task.toml` 타임아웃에 걸렸습니다. `baekji`는 8문항(`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`)을, `dsh`는 6문항(`gcode-to-text`는 `baekji` 이미지 읽기 지원 상태에서도 1회 실행 실패)을 단독 통과했습니다.
 - Codex CLI 대비 실행 속도 (GPT-6.2 Sol): TB-2.1 Hard-30, 3턴 L3, 극한 3과제 전 구간에서 Codex CLI가 `unified_exec`와 `code-mode` 묶음 실행 덕분에 **17%–27%** 빨랐습니다(Hard-30 전체 기준 `baekji` +30.9%, 실제 풀이 26/30 기준 +26.2%). 반면 `baekji`는 피크 컨텍스트 **36%–52%**, 비용 **7%–33%**를 줄였습니다.
