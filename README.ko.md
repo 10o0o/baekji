@@ -10,7 +10,7 @@
 > **Simple is best.**
 > 꼭 필요한 4개의 도구와 1k 미만 프롬프트만 남긴 백지 같은 Rust 코딩 에이전트입니다.
 
-[빠른 시작](#빠른-시작) | [왜 baekji인가요?](#왜-baekji인가요) | [벤치마크](#벤치마크) | [프로바이더 연결](#프로바이더-연결) | [명령어와 단축키](#자주-쓰는-명령어와-단축키) | [선택 설정](#선택-설정-examples) | [아키텍처](docs/architecture.md)
+[빠른 시작](#quick-start) | [왜 baekji인가요?](#why-baekji) | [벤치마크](#benchmarks) | [프로바이더 연결](#connecting-providers) | [명령어와 단축키](#everyday-commands-and-shortcuts) | [선택 설정](#optional-configuration) | [아키텍처](docs/architecture.md)
 
 ![baekji 대화형 TUI 데모](docs/assets/demo.gif)
 
@@ -18,6 +18,7 @@
 
 ---
 
+<a id="quick-start"></a>
 ## 빠른 시작
 
 ### 1. 설치
@@ -83,6 +84,7 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 ---
 
+<a id="why-baekji"></a>
 ## 왜 baekji인가요?
 
 백지(白紙)는 아무것도 덧칠하지 않은 깨끗한 흰 종이를 뜻합니다.
@@ -96,6 +98,7 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 - 터미널 중심 TUI: 종료 시 원래 화면 복원, 스크롤 잠금 마우스 휠과 클릭, 드래그 자동 복사, 실시간 마크다운 표 렌더링, 클립보드 이미지 붙여넣기(`Alt+V`, `Ctrl+V`)를 지원합니다. 대화형 `/permissions`와 `ask_user` 카드, OS 샌드박스 `auto-edit`, `/undo`와 `/rewind`, 분기 가능한 `.jsonl` 세션, 토큰을 쓰지 않는 선택형 셸 훅도 포함합니다.
 - 의도적으로 뺀 기능: 무거운 플러그인 런타임, 수천 토큰짜리 시스템 프롬프트, Node.js와 Python 의존성, 타사 도구 인증 파일 접근은 넣지 않았습니다.
 
+<a id="benchmarks"></a>
 ## 벤치마크
 
 - 컨테이너 스위트: 공식 Harbor 0.32.0(`harbor run`)과 공식 `task.toml` 타임아웃, 리소스 규격 그대로 실행했습니다.
@@ -183,6 +186,7 @@ baekji doctor     # 설정, 연결된 프로바이더, OS 샌드박스, 로컬 �
 
 > 이 결과는 UC Berkeley의 [HarnessTax 논문](https://arxiv.org/abs/2612.05657)과 같은 방향입니다. 무거운 프롬프트와 도구 계층, 다중 에이전트 조율은 해결률 향상 없이 2–5배의 고정 비용만 늘립니다. 원본 로그, Harbor 재현 스크립트, 제외한 기능 실험(백그라운드 자동 검증, 15초 미만 조기 전환, 자동 `/plan`, 로컬 코드 실행 모드, 자동 3단 모델 승격) 전체는 [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab)에 공개했습니다.
 
+<a id="connecting-providers"></a>
 ## 프로바이더 연결
 
 TUI에서 `/connect`를 실행하거나 표준 API 키 환경변수를 설정하면 바로 연결됩니다.
@@ -218,6 +222,7 @@ providers:
 - 시크릿 보호: YAML에 실제 키가 실수로 들어가지 않도록 로드 시 `api_key_env` 형식과 비밀 헤더(`extra_headers`)를 자동 차단합니다.
 - 기본 프로바이더 덮어쓰기와 예시: `openai-codex`를 제외한 기본 API 키 프로바이더도 같은 방식으로 URL과 헤더를 바꿀 수 있습니다. Z.ai, Kimi, MiniMax, DeepSeek, 사내 프록시 템플릿은 [`examples/harness.yaml`](examples/harness.yaml)에서 확인할 수 있습니다.
 
+<a id="everyday-commands-and-shortcuts"></a>
 ## 자주 쓰는 명령어와 단축키
 
 | 명령어 / 단축키 | 하는 일 |
@@ -238,6 +243,7 @@ providers:
 | `Ctrl+O` | 도구 실행 결과 접기/펼치기 |
 | `!<명령어>` | 터미널에서 로컬 셸 명령 바로 실행 |
 
+<a id="optional-configuration"></a>
 ## 선택 설정 (`examples/`)
 
 기본값만으로도 충분히 동작합니다. 멀티 프로바이더 라우팅, 타임아웃, 자동 포맷 훅을 직접 설정하고 싶을 때만 [`examples/`](examples/) 예시 파일을 `~/.config/baekji/`로 복사해 쓰면 됩니다.
