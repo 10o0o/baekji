@@ -27,3 +27,23 @@ All three checks (plus `cargo build --release --bin baekji`) run automatically i
 - Add or update unit tests covering behavioral changes.
 - Update `README.md` and `README.ko.md` if user-facing commands or flags change.
 - PRs are merged with **Squash and merge**.
+
+## Releasing (Maintainers)
+
+1. Add a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`.
+2. Run the release helper from a clean working tree:
+
+```bash
+./scripts/release.sh X.Y.Z --push
+```
+
+`scripts/release.sh` bumps the workspace and internal crate versions in `Cargo.toml`, syncs `Cargo.lock`, runs `cargo fmt`, `clippy`, `test`, and `cargo publish --dry-run -p baekji-protocol`, then commits, tags `vX.Y.Z`, and pushes to `origin`.
+
+Pushing a `v*` tag triggers `.github/workflows/release.yml`:
+- `verify` → 5-target `build` → atomic `publish-release` (GitHub Release assets, `.sha256` checksums, and `CHANGELOG.md` notes) → `publish-crates` (crates.io OIDC Trusted Publishing in dependency order) + `update-homebrew` (`10o0o/homebrew-tap` `Formula/baekji.rb`).
+
+One-time release credentials required on GitHub / crates.io:
+- **crates.io Trusted Publishing**: registered for all 5 crates (`baekji-protocol`, `baekji-providers`, `baekji-tools`, `baekji-core`, `baekji`) with `10o0o/baekji`, workflow `release.yml`, and empty environment.
+- **Homebrew Tap secret**: repository secret `HOMEBREW_TAP_TOKEN` (fallback: `HOME_BREW_TAP_TOKEN`) using a Fine-grained PAT with `Contents: Read and write` on `10o0o/homebrew-tap`.
+
+If a downstream publish job fails transiently, rerun only the failed job (`gh run rerun <run-id> --failed`); both `publish-crates` and `update-homebrew` skip already-synced versions safely.
