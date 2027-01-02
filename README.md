@@ -133,7 +133,7 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 | L1 Repeated Reliability (k=3) | 6 scenarios x 3 (36 runs) | **18/18 (100%)** | 13/18 (5 HTTP 429 aborts) | - | - | **-59.1%** | - |
 | L3 3-Turn Evolving Session | 3 turns (6 runs) | 3/3 (100%) | 3/3 (100%) | - | **-31.3%** | **-35.5%** | **-37.0%** |
 
-*\*TB-2.1 Full-89: Interleaved on 100% OpenCode Go with stock Harbor 0.32.0, official `task.toml` timeouts, and symmetric `max_tokens=65536`. Batch 1 (10 tasks) measured cold setup (`dsh` npm install 1,890.3s vs `baekji` static binary upload 2.3s). Batches 2–9 (79 tasks) mounted a read-only frozen Node 24 and `dsh` bundle via stock Harbor `--mounts` (0% PATH pollution, setup 20.4s vs 20.1s). Pure `agent_execution` time excludes setup.*
+*\*TB-2.1 Full-89: Run interleaved on 100% OpenCode Go with stock Harbor 0.32.0, official `task.toml` timeouts, and matching `max_tokens=65536`. The first 10 tasks measured full container setup (`dsh` npm install 1,890.3s vs `baekji` binary upload 2.3s); the remaining 79 mounted a pre-bundled read-only Node 24 and `dsh` image via `--mounts` (setup 20.4s vs 20.1s). Reported execution time excludes setup.*
 
 *\*SWE-bench-Live Core-12: Retained as an unverified automated post-cutoff check. Four tasks fell back from Vercel to OpenCode Go after a transient transport error.*
 
@@ -149,23 +149,23 @@ Each model is benchmarked directly against its own vendor's first-party CLI harn
 | L1 Behavioral Micro-Evals (GPT-6.2 Sol, k=1 serial) | 6 (12) | 6/6 (100%) | 6/6 (100%) | **-86.5%** | **-62.2%** | -26.7% wall-clock (95.7s vs 130.7s) |
 | L3 3-Turn Evolving Session (`--session` vs `codex exec resume`) | 3 turns (6) | 3/3 (100%) | 3/3 (100%) | **-51.6%** | **-11.0%** | 24.2k vs 50.0k T3 peak ($0.231 vs $0.259)* |
 | Extreme 3-Task Subset (GPT-6.2 Sol, medium) | 3 (6) | 1/3 (33.3%) | 1/3 (33.3%) | **-36.2%** | **-32.5%** | Exact tie on all sub-tests (1/3, 2/7, PASS); -58.2% cost on torch-pp |
-| GPT-6.3 Astra Hard-4 Rescue and Neutral xarray (medium, high) | 4 + 1 (18) | Medium 0/4; neutral 18/18 | Medium 0/4; neutral 18/18 | **-37.9% to -40.0%** | **-27.9% to -38.9%** | Symmetric runs only; steps -19.3% to -32.7% |
-| GPT-6.3 Astra Extreme Long-Horizon (max, 25m) | 1 (2) | 0/1 (2/4) | 0/1 (2/4) | **-54.8%** | **-49.8%** | 32k–35k reasoning tok, $5.09 vs $10.13, 82.4k vs 182.4k peak, 65 vs 132 steps (-50.8%) |
+| GPT-6.3 Astra Hard-4 Rescue and xarray Sanity Check (medium, high) | 4 + 1 (18) | Hard 0/4; xarray 18/18 | Hard 0/4; xarray 18/18 | **-37.9% to -40.0%** | **-27.9% to -38.9%** | Symmetric runs only; steps -19.3% to -32.7% |
+| GPT-6.3 Astra Extreme Long-Horizon (max, 25m) | 1 (2) | 0/1 (2/4 sub-tests) | 0/1 (2/4 sub-tests) | **-54.8%** | **-49.8%** | 32k–35k reasoning tok, $5.09 vs $10.13, 82.4k vs 182.4k peak, 65 vs 132 steps (-50.8%) |
 
-*\*TB-2.1 Hard-30: Serial (`-n 1`) task-by-task on stock Harbor 0.32.0 (`baekji` `musl` vs Harbor built-in `codex` 0.180.0 `musl` with read-only static binary and CA bundle mounts). Four tasks triggered symmetric 2:2 turn-1 upstream safety refusals (Codex refused `dna-assembly`, `protein-assembly`; `baekji` refused `feal-differential-cryptanalysis`, `feal-linear-cryptanalysis`), so both unfiltered 30/30 and executed 26/30 totals are shown.*
+*\*TB-2.1 Hard-30: Run serially one task at a time on stock Harbor 0.32.0 (`baekji` `musl` vs Harbor built-in `codex` 0.180.0 `musl` static binary mount). Both harnesses hit 2 turn-1 upstream safety refusals each, so both unfiltered 30/30 and executed 26/30 totals are shown.*
 
-*\*L3 and GPT-6.3 Astra: `codex exec resume` reports cumulative thread usage in `turn.completed`, so comparisons use the exact final session total. GPT-6.3 Astra rows include strictly symmetric wire-effort runs only.*
+*\*L3 and GPT-6.3 Astra: `codex exec resume` reports cumulative session tokens, so L3 compares final 3-turn totals. GPT-6.3 Astra rows include strictly symmetric API and effort runs only.*
 
-#### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): Early Prefix Checkpoint (10/63 Pairs)
+#### Terminal-Bench 4.1 CPU-Only (GPT-6.3 Astra high): Early 10-Pair Checkpoint (10/63 Pairs)
 
 Due to a personal subscription's weekly quota limit, this unedited checkpoint covers the first 10 pairs (alphabetical tasks 1–9 plus the non-root `risk-scorer-replay` task, 20 serial Harbor 0.32.0 runs).
 
 | Scope | Tasks (Runs) | baekji (`musl`) | Codex CLI 0.180.0 (`musl`) | Steps Delta | Peak Context Delta | Cost Delta | Notes |
 | :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |
-| Unfiltered Early Prefix Checkpoint (10/63) | 10 (20) | 6/10 (60.0%) | 7/10 (70.0%) | **-36.8%** | **-33.7%** | **-40.0%** | McNemar p = 1.000; $14.46 vs $24.07; 296 vs 468 st |
+| First 10 Pairs (10/63) | 10 (20) | 6/10 (60.0%) | 7/10 (70.0%) | **-36.8%** | **-33.7%** | **-40.0%** | McNemar p = 1.000; $14.46 vs $24.07; 296 vs 468 steps |
 | Excl. Upstream Sequence-Label Bug (`atrx-vep-crispr`) | 9 (18) | **6/9 (66.7%)** | 6/9 (66.7%) | **-38.0%** | **-33.2%** | **-40.6%** | Exact 9/9 parity; shared PASS 6/6 cost **-44.3%** ($10.76 vs $19.32)* |
 
-*\*Upstream bug (`atrx-vep-crispr`): [harbor-framework/terminal-bench#1646](https://github.com/harbor-framework/terminal-bench/issues/1646) and [PR #2852](https://github.com/harbor-framework/terminal-bench/pull/2852). Both arms passed `ctr-optimization` (48h real-time simulator, $2.88 vs $4.73), `cumulative-layout-shift` (`skills_dir`, $4.22 vs $9.22, -54.2%), and non-root `USER nobody` `risk-scorer-replay` ($1.07 vs $1.43). Full ledger: [agent-harness-lab Report 35](https://github.com/10o0o/agent-harness-lab/blob/main/docs/research/35-exp39-harbor-tb41-astra-high-canary10-2027.md).*
+*\*Upstream bug (`atrx-vep-crispr`): [harbor-framework/terminal-bench#1646](https://github.com/harbor-framework/terminal-bench/issues/1646) and [PR #2852](https://github.com/harbor-framework/terminal-bench/pull/2852). Notable shared passes include a real-time simulator task ($2.88 vs $4.73), a layout optimization task ($4.22 vs $9.22, -54.2%), and a non-root verification task ($1.07 vs $1.43). Per-task logs: [agent-harness-lab Report 35](https://github.com/10o0o/agent-harness-lab/blob/main/docs/research/35-exp39-harbor-tb41-astra-high-canary10-2027.md).*
 
 ### Trade-Offs and Limitations
 
@@ -178,7 +178,7 @@ Due to a personal subscription's weekly quota limit, this unedited checkpoint co
 
 - Sampling variance: Pass differences of 1–4 tasks at n = 26–126 fall within sampling noise (p = 0.36–1.00). The reproducible advantage lies in footprint, context efficiency, and cost.
 - Step budget vs. runtime (Senior SWE-bench Full-25): Raising `--max-steps 200` lifted passes from 8/25 to 11/25, at +11.3% execution time (15,305.7s vs 13,745.8s).
-- Timeouts and task split (TB-2.1 Full-89): Both arms hit official `task.toml` timeouts on 4 long-horizon tasks (`extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `train-fasttext`). Exclusive wins split 8 for `baekji` (`db-wal-recovery`, `extract-elf`, `hf-model-inference`, `kv-store-grpc`, `mcmc-sampling-stan`, `raman-fitting`, `regex-chess`, `sanitize-git-repo`) and 6 for `dsh` (including `gcode-to-text`, which failed single-shot even with `baekji` multimodal `read`).
+- Timeouts and per-task variance (TB-2.1 Full-89): Both harnesses hit the official timeout on 4 long-running tasks. Across the 14 tasks where results diverged, `baekji` solved 8 and `dsh` solved 6 (including the image-reading task `gcode-to-text`, which `baekji` missed).
 - Wall-clock speed vs. Codex CLI (GPT-6.2 Sol): Across TB-2.1 Hard-30, 3-turn L3, and extreme 3-task runs, Codex CLI finished **17%–27%** faster (`baekji` +30.9% on Hard-30 unfiltered, +26.2% on executed 26/30) via native `unified_exec` and `code-mode` multi-command chaining. Meanwhile `baekji` cut peak context by **36%–52%** and cost by **7%–33%**.
 
 > These findings align with UC Berkeley's [HarnessTax paper](https://arxiv.org/abs/2612.05657): heavy prompt layers, tool bloat, and multi-agent coordination often add 2–5x fixed overhead without reliably lifting solve rates. Full logs, Harbor scripts, and excluded feature ablations (background auto-verify, sub-15s async detach, automatic `/plan`, local code-execution mode, automatic 3-tier model escalation) live in [10o0o/agent-harness-lab](https://github.com/10o0o/agent-harness-lab).
